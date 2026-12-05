@@ -1,4 +1,4 @@
-name: Test luxor1_loader v1 (Luxor 1 - loader DLL PE + relokasi + shim MSVCRT/INI, base dari luxor_loader v20) - compile + dry-run
+name: Test luxor1_loader v2 (diagnosa GL antar-thread; Luxor 1 - loader DLL PE + relokasi + shim MSVCRT/INI, base dari luxor_loader v20) - compile + dry-run
 
 # Luxor 1 (MumboJumbo 2005): Luxor.exe + 16 DLL game (core, gfx2d, gfx2d_ogl, ui2, snd3d, ...).
 # Dibangun di atas luxor_loader v20 (Luxor 3). Tambahan utama v1:
@@ -956,9 +956,28 @@ jobs:
           static U g_fake_glrc = 0x00040000u; /* HGLRC palsu, konsisten sepanjang proses */
 
           static U  WINAPI w_wglCreateContext(U hdc) { GLT("wglCreateContext"); (void)hdc; ensure_sdl_window(); return g_fake_glrc; }
+          /* v2 DIAGNOSA: catat hasil MakeCurrent per thread (perilaku tidak diubah). */
           static U  WINAPI w_wglMakeCurrent(U hdc, U hglrc) { GLT("wglMakeCurrent");
-              (void)hdc; if (hglrc == 0) return 1; /* release context: no-op, context SDL2 tetap current */
-              ensure_sdl_window(); if (g_win && g_glctx && !g_glx) SDL_GL_MakeCurrent(g_win, g_glctx); return 1;
+              static int n;
+              (void)hdc;
+              long tid = (long)syscall(SYS_gettid);
+              if (hglrc == 0) { /* release context: no-op, context SDL2 tetap current */
+                  if (n++ < 60) fprintf(stderr, "[gl] tid=%ld wglMakeCurrent release\n", tid);
+                  return 1;
+              }
+              ensure_sdl_window();
+              if (g_win && g_glctx && !g_glx) {
+                  int rc = SDL_GL_MakeCurrent(g_win, g_glctx);
+                  if (n++ < 60) fprintf(stderr, "[gl] tid=%ld MakeCurrent rc=%d %s\n", tid, rc, rc ? SDL_GetError() : "ok");
+              }
+              return 1;
+          }
+          /* v2 DIAGNOSA: laporkan upload texture dari thread yang tidak memegang context GL. */
+          static void tex_check(const char *fn, I w, I h, U fmt) {
+              static int n;
+              if (!g_glx && !SDL_GL_GetCurrentContext() && n++ < 60)
+                  fprintf(stderr, "[gl] %s TANPA context tid=%ld %dx%d fmt=0x%x\n",
+                          fn, (long)syscall(SYS_gettid), w, h, fmt);
           }
           static U  WINAPI w_wglDeleteContext(U hglrc) { GLT("wglDeleteContext"); (void)hglrc; return 1; } /* context asli dihapus saat proses exit */
 
@@ -974,6 +993,7 @@ jobs:
           static void WINAPI w_glTexParameteri(U target, U pname, I param) { GLT("glTexParameteri"); glTexParameteri(target, pname, param); }
           static U    WINAPI w_glGetError(void) { GLT("glGetError"); return (U)glGetError(); }
           static void WINAPI w_glTexImage2D(U target, I level, I internalfmt, I w, I h, I border, U format, U type, const void *px) { GLT("glTexImage2D");
+              tex_check("glTexImage2D", w, h, format);
               glTexImage2D(target, level, internalfmt, w, h, border, format, type, px);
           }
           static void WINAPI w_glGenTextures(I n, U *t) { GLT("glGenTextures"); glGenTextures(n, t); }
@@ -1462,7 +1482,7 @@ jobs:
           static void WINAPI w_glGetIntegerv(U pname, I *p) { GLT("glGetIntegerv"); glGetIntegerv(pname, p); }
           static const uint8_t *WINAPI w_glGetString(U name) { GLT("glGetString"); return glGetString(name); }
           static void WINAPI w_glReadPixels(I x, I y, I w, I h, U fmt, U type, void *px) { GLT("glReadPixels"); glReadPixels(x, y, w, h, fmt, type, px); }
-          static void WINAPI w_glTexSubImage2D(U t, I lv, I xo, I yo, I w, I h, U fmt, U type, const void *px) { GLT("glTexSubImage2D"); glTexSubImage2D(t, lv, xo, yo, w, h, fmt, type, px); }
+          static void WINAPI w_glTexSubImage2D(U t, I lv, I xo, I yo, I w, I h, U fmt, U type, const void *px) { GLT("glTexSubImage2D"); tex_check("glTexSubImage2D", w, h, fmt); glTexSubImage2D(t, lv, xo, yo, w, h, fmt, type, px); }
           static void WINAPI w_glVertex2i(I x, I y) { GLT("glVertex2i"); glVertex2i(x, y); }
           static U WINAPI w_wglShareLists(U a, U b) { (void)a; (void)b; return 1; }
           static U WINAPI w_wglSwapBuffers(U hdc) { return w_SwapBuffers(hdc); }
@@ -2313,7 +2333,7 @@ jobs:
       - name: Upload binary hasil compile
         uses: actions/upload-artifact@v4
         with:
-          name: luxor1-loader-x86-binary-v1
+          name: luxor1-loader-x86-binary-v2
           path: |
             out_loader
             out_loader_dry
@@ -2324,7 +2344,7 @@ jobs:
 
       - name: Summary
         run: |
-          echo "## Hasil test luxor1_loader v1" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Hasil test luxor1_loader v2" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Target: semua modul Luxor 1 termuat, kosong=0 di baris TOTAL import." >> "$GITHUB_STEP_SUMMARY"
           echo "Lihat log step 'Jalankan --dry terhadap Luxor3.exe asli' utk konfirmasi." >> "$GITHUB_STEP_SUMMARY"
