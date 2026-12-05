@@ -1450,10 +1450,19 @@ jobs:
           /* ---- modul native pengganti: dsetup, crash, luxorres ---- */
           static U WINAPI w_DSetup11(U *ver, U *rev) { TR("DirectXSetupGetVersion\n"); if (ver) *ver = 0x00040009u; if (rev) *rev = 904; return 1; }
           static U cd_InitCrashHandler(const char *a, const char *b) { (void)a; (void)b; TR("InitCrashHandler (dilewati)\n"); return 1; }
-          /* luxorres.dll = wrapper: entry exe = push <OEP>; call mainDLLInit. Asli: init trial lalu panggil OEP (tidak kembali). */
-          static U cd_mainDLLInit(U oep) {
-              fprintf(stderr, "[ll] luxorres!mainDLLInit(%08x) -> trial dilewati, langsung panggil entry asli\n", oep); fflush(NULL);
-              if (oep) ((void (*)(void))(uintptr_t)oep)();
+          /* luxorres.dll = wrapper GameHouse: entry exe (.garr) = push <info>; call mainDLLInit(info).
+             info = {ver, nama, url, daftar-kunci, daftar-2, mode, [extra], OEP^kunci}. Asli: cek trial/registrasi lalu
+             jmp ke OEP (tidak kembali). Di sini: decode OEP (kunci = "Lux0424GHC", dari luxorres.dll@0xc000) dan lompat. */
+          static U cd_mainDLLInit(const char *info) {
+              const char *p = info + 4; p += strlen(p) + 1; p += strlen(p) + 1;
+              while (*p) p += strlen(p) + 1; p++;
+              while (*p) p += strlen(p) + 1; p++;
+              U mode = *(const U *)p; p += 4; if (mode > 1) p += 4;
+              U key = 0; for (const char *k = "Lux0424GHC"; *k; k++) key = ((key << 8) | (key >> 24)) | (U)(I)(signed char)*k;
+              U oep = *(const U *)p ^ key;
+              fprintf(stderr, "[ll] luxorres!mainDLLInit: mode=%u OEP=%08x (trial dilewati)\n", mode, oep); fflush(NULL);
+              if (!in_game_code(oep)) { fprintf(stderr, "[ll] OEP di luar modul game, batal\n"); _exit(97); }
+              ((void (*)(void))(uintptr_t)oep)();
               return 1;
           }
 
