@@ -1450,7 +1450,12 @@ jobs:
           /* ---- modul native pengganti: dsetup, crash, luxorres ---- */
           static U WINAPI w_DSetup11(U *ver, U *rev) { TR("DirectXSetupGetVersion\n"); if (ver) *ver = 0x00040009u; if (rev) *rev = 904; return 1; }
           static U cd_InitCrashHandler(const char *a, const char *b) { (void)a; (void)b; TR("InitCrashHandler (dilewati)\n"); return 1; }
-          static U cd_mainDLLInit(U a) { (void)a; fprintf(stderr, "[ll] luxorres!mainDLLInit dilewati (mode full/non-trial)\n"); return 1; }
+          /* luxorres.dll = wrapper: entry exe = push <OEP>; call mainDLLInit. Asli: init trial lalu panggil OEP (tidak kembali). */
+          static U cd_mainDLLInit(U oep) {
+              fprintf(stderr, "[ll] luxorres!mainDLLInit(%08x) -> trial dilewati, langsung panggil entry asli\n", oep); fflush(NULL);
+              if (oep) ((void (*)(void))(uintptr_t)oep)();
+              return 1;
+          }
 
           /* ---- MSVCRT (cdecl). Luxor 1 memakai CRT dinamis, jadi semuanya harus disediakan loader ---- */
           static char g_iob[96];                    /* _iob: stdin/stdout/stderr (32 byte per FILE di MSVCRT) */
