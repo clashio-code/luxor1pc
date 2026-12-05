@@ -1748,15 +1748,25 @@ jobs:
                 fprintf(stderr, "\n"); }
               U eip = (U)r[REG_EIP];
               if (in_game_code(eip)) { /* di dalam kode modul game */
-                  const uint8_t *c = (const uint8_t *)(uintptr_t)(eip - 64);
-                  fprintf(stderr, "[ll] kode eip-64..eip+31:");
-                  for (int i = 0; i < 96; i++) fprintf(stderr, "%s%02x", i % 16 ? " " : "\n[ll]   ", c[i]);
+                  /* v3: jangan baca eip-64 kalau keluar dari modul (eip=0x400003 -> crash rekursif di handler) */
+                  U lo = in_game_code(eip - 64) ? eip - 64 : eip, hi = in_game_code(eip + 31) ? eip + 32 : eip + 1;
+                  const uint8_t *c = (const uint8_t *)(uintptr_t)lo;
+                  fprintf(stderr, "[ll] kode %08x..%08x (eip=%08x):", lo, hi - 1, eip);
+                  for (U i = 0; i < hi - lo; i++) fprintf(stderr, "%s%02x", i % 16 ? " " : "\n[ll]   ", c[i]);
                   fprintf(stderr, "\n");
               }
               const U *sp = (const U *)(uintptr_t)r[REG_ESP];
+              int ndump = 0;
               for (int i = 0; i < 128; i++) {
-                  if (i < 8) fprintf(stderr, "[ll] [esp+%03x] = %08x\n", i * 4, sp[i]);
+                  if (i < 16) fprintf(stderr, "[ll] [esp+%03x] = %08x\n", i * 4, sp[i]);
                   else if (in_game_code(sp[i])) { char lb[96]; fprintf(stderr, "[ll] [esp+%03x] = %08x (%s)\n", i * 4, sp[i], mod_label(sp[i], lb, sizeof lb)); }
+                  /* v3: dump 32 byte kode tepat sebelum return address game pertama (= instruksi call + push argumen) */
+                  if (sp[i] > 0x00401000u && in_game_code(sp[i]) && in_game_code(sp[i] - 32) && ndump < 4) {
+                      char lb[96]; const uint8_t *c = (const uint8_t *)(uintptr_t)(sp[i] - 32); ndump++;
+                      fprintf(stderr, "[ll] kode sebelum [esp+%03x] (%s), 32 byte:", i * 4, mod_label(sp[i], lb, sizeof lb));
+                      for (int j = 0; j < 32; j++) fprintf(stderr, "%s%02x", j % 16 ? " " : "\n[ll]   ", c[j]);
+                      fprintf(stderr, "\n");
+                  }
               }
               if (sig == SIGSEGV && in_game_code((U)r[REG_EIP]) && n_seh++ < 32) {
                   seh_redirect(r, (U)(uintptr_t)si->si_addr); return;
