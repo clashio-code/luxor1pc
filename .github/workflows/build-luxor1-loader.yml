@@ -1498,6 +1498,60 @@ jobs:
           static char *g_argv[2]; static char **g_argvp; static char *g_envp[1];
           static FILE *cd_file(void *f) { char *p = (char *)f; if (p >= g_iob && p < g_iob + sizeof g_iob) { int i = (int)((p - g_iob) / 32); return i == 0 ? stdin : i == 1 ? stdout : stderr; } return (FILE *)f; }
           static int cd_fprintf(void *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(cd_file(f), fmt, ap); va_end(ap); return r; }
+          /* sscanf aman untuk tujuan TIDAK sejajar. Game (MemoryMgr) membagi arena dengan ukuran ganjil, jadi struct
+             bisa berada di alamat ganjil (mis. ...edf). Di x86 itu aman, tapi sscanf("%f") native ARM menyimpan float
+             dgn instruksi VFP yg wajib sejajar -> SIGBUS. Solusi: konversi numerik ditulis ke buffer lokal yg sejajar,
+             lalu disalin byte-per-byte ke tujuan asli. %s/%c/%[ ditulis langsung (per-byte, aman). Maks 8 argumen. */
+          static int cd_sscanf(const char *str, const char *fmt, ...) {
+              void *dst[8], *use[8]; int sz[8]; int n = 0, overflow = 0;
+              unsigned char loc[8][16] __attribute__((aligned(16)));
+              va_list ap; va_start(ap, fmt);
+              for (const char *p = fmt; *p && !overflow; p++) {
+                  if (*p != '%') continue;
+                  p++;
+                  if (*p == '%') continue;
+                  int skip = 0, h = 0, l = 0;
+                  if (*p == '*') { skip = 1; p++; }
+                  while (*p >= '0' && *p <= '9') p++;
+                  for (;; p++) { if (*p == 'h') h++; else if (*p == 'l') l++; else break; }
+                  char c = *p; if (!c) break;
+                  if (c == '[') { p++; if (*p == '^') p++; if (*p == ']') p++; while (*p && *p != ']') p++; }
+                  if (skip) continue;
+                  if (n >= 8) { overflow = 1; break; }
+                  void *d = va_arg(ap, void *);
+                  int size = 0;
+                  switch (c) {
+                  case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': case 'n':
+                      size = h >= 2 ? 1 : h == 1 ? 2 : l >= 2 ? 8 : 4; break;
+                  case 'p': size = 4; break;
+                  case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': case 'a': case 'A':
+                      size = l ? 8 : 4; break;
+                  default: size = 0; break; /* s, c, [ : tulis langsung */
+                  }
+                  dst[n] = d; sz[n] = size;
+                  if (size) {
+                      if (((uintptr_t)d & (size >= 8 ? 7 : 3)) && size >= 4) { static int nlog; if (nlog++ < 10) TR("sscanf: tujuan tidak sejajar %p (size %d) -> disalin lewat buffer lokal\n", d, size); }
+                      memcpy(loc[n], d, size); use[n] = loc[n];
+                  } else use[n] = d;
+                  n++;
+              }
+              va_end(ap);
+              if (overflow) { va_list ap2; va_start(ap2, fmt); int r2 = vsscanf(str, fmt, ap2); va_end(ap2); return r2; }
+              int r;
+              switch (n) {
+              case 0: r = sscanf(str, fmt, (void *)0); break;
+              case 1: r = sscanf(str, fmt, use[0]); break;
+              case 2: r = sscanf(str, fmt, use[0], use[1]); break;
+              case 3: r = sscanf(str, fmt, use[0], use[1], use[2]); break;
+              case 4: r = sscanf(str, fmt, use[0], use[1], use[2], use[3]); break;
+              case 5: r = sscanf(str, fmt, use[0], use[1], use[2], use[3], use[4]); break;
+              case 6: r = sscanf(str, fmt, use[0], use[1], use[2], use[3], use[4], use[5]); break;
+              case 7: r = sscanf(str, fmt, use[0], use[1], use[2], use[3], use[4], use[5], use[6]); break;
+              default: r = sscanf(str, fmt, use[0], use[1], use[2], use[3], use[4], use[5], use[6], use[7]); break;
+              }
+              for (int i = 0; i < n; i++) if (sz[i]) memcpy(dst[i], loc[i], sz[i]);
+              return r;
+          }
           static int cd_fflush(void *f) { return f ? fflush(cd_file(f)) : fflush(stderr); }
           static U cd_fwrite(const void *b, U sz, U n, void *f) { if (!b || !sz || !n) { TR("fwrite guard: b=%p sz=%u n=%u\n", b, sz, n); return 0; } return (U)fwrite(b, sz, n, cd_file(f)); }
           static U cd_fread(void *b, U sz, U n, void *f) { if (!b || !sz || !n) { TR("fread guard: b=%p sz=%u n=%u\n", b, sz, n); return 0; } return (U)fread(b, sz, n, cd_file(f)); }
@@ -1669,7 +1723,7 @@ jobs:
                   XC("qsort", qsort),
                   XC("realloc", realloc),
                   XC("sprintf", sprintf),
-                  XC("sscanf", sscanf),
+                  XC("sscanf", cd_sscanf),
                   XC("strncat", strncat),
                   XC("strncmp", strncmp),
                   XC("strncpy", strncpy),
