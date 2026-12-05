@@ -1245,7 +1245,18 @@ jobs:
           ST6(RegSetValueExA, 5)
           ST6(RegSetValueExW, 5)
           ST4(DirectDrawCreateEx, 0x80004005u)
-          ST3(DirectDrawEnumerateExA, 0)
+          /* Luxor 1 (gfx2d_ogl) menghitung/mengisi daftar "device" lewat DirectDrawEnumerateExA(cb, ctx, flags).
+             Stub lama return 0 tanpa memanggil callback -> jumlah device 0 -> alloc(0)=NULL -> init gagal ->
+             shutdown deref [this+0x50]=NULL (+0x110) -> crash di _stricmp. Sekarang callback dipanggil sekali
+             untuk display utama: GUID=NULL, desc, name="display" (nama dibandingkan _stricmp(..,"display")). */
+          static U WINAPI w_DirectDrawEnumerateExA(U cb, U ctx, U flags) {
+              typedef U (WINAPI *ddenum_cb_t)(void *guid, const char *desc, const char *name, void *ctx, void *hmon);
+              (void)flags;
+              TR("DirectDrawEnumerateExA cb=%08x -> 1 device (display)\n", (unsigned)cb);
+              if (!cb) return 0;
+              ((ddenum_cb_t)(uintptr_t)cb)(NULL, "Primary Display Driver", "display", (void *)(uintptr_t)ctx, NULL);
+              return 0; /* DD_OK */
+          }
           ST10(CreateProcessA, 0)
           ST0(DebugBreak, 0)
           ST1(DisableThreadLibraryCalls, 1)
