@@ -1,4 +1,4 @@
-name: Test luxor1_loader v2 (diagnosa GL antar-thread; Luxor 1 - loader DLL PE + relokasi + shim MSVCRT/INI, base dari luxor_loader v20) - compile + dry-run
+name: Test luxor1_loader v3 (fix texture hitam - antrean GL antar-thread; Luxor 1 - loader DLL PE + relokasi + shim MSVCRT/INI, base dari luxor_loader v20) - compile + dry-run
 
 # Luxor 1 (MumboJumbo 2005): Luxor.exe + 16 DLL game (core, gfx2d, gfx2d_ogl, ui2, snd3d, ...).
 # Dibangun di atas luxor_loader v20 (Luxor 3). Tambahan utama v1:
@@ -706,6 +706,7 @@ jobs:
           static U g_fake_hwnd = 0x00020000u;   /* HWND palsu, konsisten sepanjang proses */
           static U g_fake_hdc  = 0x00030000u;   /* HDC palsu */
 
+          static void texq_flush(void);
           static void ensure_sdl_window(void) {
               if (g_win) return;
               if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
@@ -762,6 +763,7 @@ jobs:
               const char *rn = (const char *)gs(GL_RENDERER), *ver = (const char *)gs(GL_VERSION);
               fprintf(stderr, "[ll] GL renderer=%s versi=%s\n", rn ? rn : "(null)", ver ? ver : "(null)");
               if (getenv("LUXOR_DIAG")) { fprintf(stderr, "[ll] DIAG ok, keluar\n"); fflush(NULL); _exit(0); }
+              texq_flush(); /* isi stok nama texture */
               TR("SDL window+GLcontext siap (game %dx%d -> layar %dx%d)\n", g_win_w, g_win_h, g_scr_w, g_scr_h);
           }
           /* ---- USER32 ---- */
@@ -931,7 +933,7 @@ jobs:
           /* ---- GDI32 ---- */
           static I  WINAPI w_ChoosePixelFormat(U hdc, const void *pfd) { (void)hdc;(void)pfd; return 1; }
           static U  WINAPI w_SetPixelFormat(U hdc, I fmt, const void *pfd) { (void)hdc;(void)fmt;(void)pfd; return 1; }
-          static U  WINAPI w_SwapBuffers(U hdc) { GLT("SwapBuffers"); (void)hdc; if (g_win) { input_pump(); draw_cursor(); glFlush(); if (g_glx) glXSwapBuffers(NULL, 0); else SDL_GL_SwapWindow(g_win); } return 1; }
+          static U  WINAPI w_SwapBuffers(U hdc) { GLT("SwapBuffers"); (void)hdc; if (g_win) { texq_flush(); input_pump(); draw_cursor(); glFlush(); if (g_glx) glXSwapBuffers(NULL, 0); else SDL_GL_SwapWindow(g_win); } return 1; }
 
           /* ------------------------------------------------------------------ */
           /* OPENGL32: passthrough murni ke libGL native (OpenGL 1.1 fixed-func) */
@@ -956,7 +958,7 @@ jobs:
           static U g_fake_glrc = 0x00040000u; /* HGLRC palsu, konsisten sepanjang proses */
 
           static U  WINAPI w_wglCreateContext(U hdc) { GLT("wglCreateContext"); (void)hdc; ensure_sdl_window(); return g_fake_glrc; }
-          /* v2 DIAGNOSA: catat hasil MakeCurrent per thread (perilaku tidak diubah). */
+          /* catat hasil MakeCurrent per thread; gagal di thread kedua itu wajar (ditangani antrean v3) */
           static U  WINAPI w_wglMakeCurrent(U hdc, U hglrc) { GLT("wglMakeCurrent");
               static int n;
               (void)hdc;
@@ -972,12 +974,107 @@ jobs:
               }
               return 1;
           }
-          /* v2 DIAGNOSA: laporkan upload texture dari thread yang tidak memegang context GL. */
-          static void tex_check(const char *fn, I w, I h, U fmt) {
-              static int n;
-              if (!g_glx && !SDL_GL_GetCurrentContext() && n++ < 60)
-                  fprintf(stderr, "[gl] %s TANPA context tid=%ld %dx%d fmt=0x%x\n",
-                          fn, (long)syscall(SYS_gettid), w, h, fmt);
+          /* v3: thread tanpa context GL (WorkerMain, saat loading) tidak boleh memanggil GL: eglMakeCurrent
+           * gagal EGL_BAD_ACCESS karena context dipegang main thread. Panggilan texture-nya diantrekan
+           * (pixel disalin) lalu dijalankan main thread di glBindTexture / SwapBuffers. */
+          enum { TQ_IMAGE, TQ_SUB, TQ_PARAM, TQ_DELETE };
+          typedef struct TexOp {
+              struct TexOp *next;
+              int op;
+              U target, tex, format, type, pname;
+              I level, ifmt, x, y, w, h, border, param;
+              I align, rowlen, skiprows, skippix;
+              void *px;
+          } TexOp;
+          #define TQ_POOL 4096
+          static pthread_mutex_t tq_lock = PTHREAD_MUTEX_INITIALIZER;
+          static TexOp *tq_head, *tq_tail;
+          static U tq_pool[TQ_POOL];
+          static int tq_npool, tq_maxtex = 2048;
+          /* state "context" milik thread tanpa context */
+          static __thread U tq_bound;
+          static __thread I tq_align = 4, tq_rowlen, tq_skiprows, tq_skippix;
+
+          static int noctx(void) { return g_win && !g_glx && !SDL_GL_GetCurrentContext(); }
+
+          static size_t tq_bytes(I w, I h, U fmt, U type) {
+              size_t bpp, comp = 4;
+              if (w <= 0 || h <= 0) return 0;
+              if (fmt == 0x1907 || fmt == 0x80E0) comp = 3;                         /* RGB, BGR */
+              else if (fmt == 0x190A) comp = 2;                                     /* LUMINANCE_ALPHA */
+              else if (fmt == 0x1906 || fmt == 0x1909) comp = 1;                    /* ALPHA, LUMINANCE */
+              if (type == 0x1400 || type == 0x1401) bpp = comp;                     /* byte */
+              else if (type == 0x8033 || type == 0x8034 || (type >= 0x8363 && type <= 0x8366)) bpp = 2; /* packed 16 */
+              else if (type == 0x8035 || type == 0x8036 || type == 0x8367 || type == 0x8368) bpp = 4;   /* packed 32 */
+              else if (type == 0x1402 || type == 0x1403) bpp = comp * 2;
+              else bpp = comp * 4;
+              size_t row = (size_t)(tq_rowlen > 0 ? tq_rowlen : w) * bpp, a = (size_t)tq_align;
+              size_t stride = (row + a - 1) / a * a;
+              return (size_t)(tq_skiprows + h - 1) * stride + (size_t)(tq_skippix + w) * bpp;
+          }
+          static void tq_push(TexOp t, const void *px, size_t n) {
+              TexOp *e = malloc(sizeof *e);
+              if (!e) { fprintf(stderr, "[gl] antrean: malloc gagal\n"); return; }
+              *e = t; e->next = NULL; e->px = NULL;
+              e->align = tq_align; e->rowlen = tq_rowlen; e->skiprows = tq_skiprows; e->skippix = tq_skippix;
+              if (px && n) {
+                  e->px = malloc(n);
+                  if (!e->px) { fprintf(stderr, "[gl] antrean: malloc %zu gagal\n", n); free(e); return; }
+                  memcpy(e->px, px, n);
+              }
+              pthread_mutex_lock(&tq_lock);
+              if (tq_tail) tq_tail->next = e; else tq_head = e;
+              tq_tail = e;
+              pthread_mutex_unlock(&tq_lock);
+          }
+          /* nama texture untuk thread tanpa context, diambil dari stok buatan main thread */
+          static void tq_gen(I n, U *t) {
+              pthread_mutex_lock(&tq_lock);
+              for (I i = 0; i < n; i++) {
+                  t[i] = tq_npool > 0 ? tq_pool[--tq_npool] : 0;
+                  if (!t[i]) fprintf(stderr, "[gl] stok nama texture habis\n");
+              }
+              pthread_mutex_unlock(&tq_lock);
+          }
+          /* HANYA dipanggil dari thread pemegang context, di luar glBegin/glEnd */
+          static void texq_flush(void) {
+              if (g_glx || !g_win || !SDL_GL_GetCurrentContext()) return;
+              pthread_mutex_lock(&tq_lock);
+              TexOp *e = tq_head; tq_head = tq_tail = NULL;
+              if (tq_npool < TQ_POOL / 2) {
+                  glGenTextures(TQ_POOL - tq_npool, (GLuint *)&tq_pool[tq_npool]);
+                  tq_npool = TQ_POOL;
+                  GLint m = 0; glGetIntegerv(0x0D33, &m); if (m > 0) tq_maxtex = m;
+              }
+              pthread_mutex_unlock(&tq_lock);
+              if (!e) return;
+              GLint bound = 0, al = 4, rl = 0, sr = 0, sp = 0;
+              glGetIntegerv(0x8069, &bound); glGetIntegerv(0x0CF5, &al); glGetIntegerv(0x0CF2, &rl);
+              glGetIntegerv(0x0CF3, &sr); glGetIntegerv(0x0CF4, &sp);
+              int count = 0; static int nerr;
+              while (e) {
+                  TexOp *next = e->next;
+                  if (e->op == TQ_DELETE) glDeleteTextures(1, (const GLuint *)&e->tex);
+                  else {
+                      glBindTexture(e->target, e->tex);
+                      if (e->op == TQ_PARAM) glTexParameteri(e->target, e->pname, e->param);
+                      else {
+                          glPixelStorei(0x0CF5, e->align); glPixelStorei(0x0CF2, e->rowlen);
+                          glPixelStorei(0x0CF3, e->skiprows); glPixelStorei(0x0CF4, e->skippix);
+                          if (e->op == TQ_IMAGE) glTexImage2D(e->target, e->level, e->ifmt, e->w, e->h, e->border, e->format, e->type, e->px);
+                          else glTexSubImage2D(e->target, e->level, e->x, e->y, e->w, e->h, e->format, e->type, e->px);
+                          GLenum err = glGetError();
+                          if (err && nerr++ < 30)
+                              fprintf(stderr, "[gl] upload antrean error 0x%x tex=%u %dx%d ifmt=0x%x fmt=0x%x type=0x%x\n",
+                                      err, e->tex, e->w, e->h, e->ifmt, e->format, e->type);
+                      }
+                  }
+                  free(e->px); free(e); e = next; count++;
+              }
+              glBindTexture(0x0DE1, (GLuint)bound);
+              glPixelStorei(0x0CF5, al); glPixelStorei(0x0CF2, rl); glPixelStorei(0x0CF3, sr); glPixelStorei(0x0CF4, sp);
+              static int nlog;
+              if (nlog++ < 60) fprintf(stderr, "[gl] antrean dijalankan: %d operasi\n", count);
           }
           static U  WINAPI w_wglDeleteContext(U hglrc) { GLT("wglDeleteContext"); (void)hglrc; return 1; } /* context asli dihapus saat proses exit */
 
@@ -989,18 +1086,17 @@ jobs:
           }
           static void WINAPI w_glRotatef(float a, float x, float y, float z) { GLT("glRotatef"); glRotatef(a, x, y, z); }
           static void WINAPI w_glTexCoord2f(float s, float t) { GLT("glTexCoord2f"); glTexCoord2f(s, t); }
-          static void WINAPI w_glDeleteTextures(I n, const U *t) { GLT("glDeleteTextures"); glDeleteTextures(n, t); }
-          static void WINAPI w_glTexParameteri(U target, U pname, I param) { GLT("glTexParameteri"); glTexParameteri(target, pname, param); }
-          static U    WINAPI w_glGetError(void) { GLT("glGetError"); return (U)glGetError(); }
-          static void WINAPI w_glTexImage2D(U target, I level, I internalfmt, I w, I h, I border, U format, U type, const void *px) { GLT("glTexImage2D");
-              tex_check("glTexImage2D", w, h, format);
+          static void WINAPI w_glDeleteTextures(I n, const U *t) { GLT("glDeleteTextures"); if (noctx()) { for (I i = 0; i < n; i++) { TexOp o = { .op = TQ_DELETE, .tex = t[i] }; tq_push(o, NULL, 0); } return; } glDeleteTextures(n, t); }
+          static void WINAPI w_glTexParameteri(U target, U pname, I param) { GLT("glTexParameteri"); if (noctx()) { TexOp o = { .op = TQ_PARAM, .target = target, .tex = tq_bound, .pname = pname, .param = param }; tq_push(o, NULL, 0); return; } glTexParameteri(target, pname, param); }
+          static U    WINAPI w_glGetError(void) { GLT("glGetError"); if (noctx()) return 0; return (U)glGetError(); }
+          static void WINAPI w_glTexImage2D(U target, I level, I internalfmt, I w, I h, I border, U format, U type, const void *px) { GLT("glTexImage2D"); if (noctx()) { TexOp o = { .op = TQ_IMAGE, .target = target, .tex = tq_bound, .level = level, .ifmt = internalfmt, .w = w, .h = h, .border = border, .format = format, .type = type }; tq_push(o, px, tq_bytes(w, h, format, type)); return; }
               glTexImage2D(target, level, internalfmt, w, h, border, format, type, px);
           }
-          static void WINAPI w_glGenTextures(I n, U *t) { GLT("glGenTextures"); glGenTextures(n, t); }
-          static void WINAPI w_glPixelStorei(U pname, I param) { GLT("glPixelStorei"); glPixelStorei(pname, param); }
-          static void WINAPI w_glHint(U target, U mode) { GLT("glHint"); glHint(target, mode); }
-          static void WINAPI w_glEnable(U cap) { GLT("glEnable"); glEnable(cap); }
-          static void WINAPI w_glDisable(U cap) { GLT("glDisable"); glDisable(cap); }
+          static void WINAPI w_glGenTextures(I n, U *t) { GLT("glGenTextures"); if (noctx()) { tq_gen(n, t); return; } glGenTextures(n, t); }
+          static void WINAPI w_glPixelStorei(U pname, I param) { GLT("glPixelStorei"); if (noctx()) { if (pname == 0x0CF5 && param > 0) tq_align = param; else if (pname == 0x0CF2) tq_rowlen = param; else if (pname == 0x0CF3) tq_skiprows = param; else if (pname == 0x0CF4) tq_skippix = param; return; } glPixelStorei(pname, param); }
+          static void WINAPI w_glHint(U target, U mode) { GLT("glHint"); if (noctx()) { static int n; if (n++ < 10) fprintf(stderr, "[gl] glHint(0x%x) dari thread tanpa context, diabaikan\n", (unsigned)(target)); return; } glHint(target, mode); }
+          static void WINAPI w_glEnable(U cap) { GLT("glEnable"); if (noctx()) { static int n; if (n++ < 10) fprintf(stderr, "[gl] glEnable(0x%x) dari thread tanpa context, diabaikan\n", (unsigned)(cap)); return; } glEnable(cap); }
+          static void WINAPI w_glDisable(U cap) { GLT("glDisable"); if (noctx()) { static int n; if (n++ < 10) fprintf(stderr, "[gl] glDisable(0x%x) dari thread tanpa context, diabaikan\n", (unsigned)(cap)); return; } glDisable(cap); }
           static void WINAPI w_glCullFace(U mode) { GLT("glCullFace"); glCullFace(mode); }
           static void WINAPI w_glFrontFace(U mode) { GLT("glFrontFace"); glFrontFace(mode); }
           static void WINAPI w_glPointSize(float sz) { GLT("glPointSize"); glPointSize(sz); }
@@ -1031,7 +1127,7 @@ jobs:
               if (g_attr_log++ < 16) { fprintf(stderr, "[ll] glPushAttrib(0x%x) depth->%d%s\n", mask, g_attr_depth, attr_skip() ? " (DILEWATI)" : ""); fflush(stderr); }
               if (!attr_skip()) glPushAttrib(mask);
           }
-          static void WINAPI w_glBindTexture(U target, U tex) { GLT("glBindTexture"); glBindTexture(target, tex); }
+          static void WINAPI w_glBindTexture(U target, U tex) { GLT("glBindTexture"); if (noctx()) { if (target == 0x0DE1) tq_bound = tex; return; } texq_flush(); glBindTexture(target, tex); }
           static void WINAPI w_glEnd(void) { GLT("glEnd"); glEnd(); }
           static void WINAPI w_glVertex2f(float x, float y) { GLT("glVertex2f"); glVertex2f(x, y); }
           static void WINAPI w_glBegin(U mode) { GLT("glBegin"); glBegin(mode); }
@@ -1477,12 +1573,12 @@ jobs:
               (void)hdc; switch (idx) { case 12: return 32; case 14: return 1; case 8: return (U)g_scr_w; case 10: return (U)g_scr_h; case 88: case 90: return 96; default: return 0; }
           }
           static U WINAPI w_timeGetTime(void) { return w_GetTickCount(); }
-          static void WINAPI w_glFlush(void) { GLT("glFlush"); glFlush(); }
+          static void WINAPI w_glFlush(void) { GLT("glFlush"); if (noctx()) { static int n; if (n++ < 10) fprintf(stderr, "[gl] glFlush(0x%x) dari thread tanpa context, diabaikan\n", (unsigned)(0)); return; } glFlush(); }
           static void WINAPI w_glColor4ubv(const uint8_t *v) { GLT("glColor4ubv"); glColor4ub(v[0], v[1], v[2], v[3]); }
-          static void WINAPI w_glGetIntegerv(U pname, I *p) { GLT("glGetIntegerv"); glGetIntegerv(pname, p); }
+          static void WINAPI w_glGetIntegerv(U pname, I *p) { GLT("glGetIntegerv"); if (noctx()) { *p = pname == 0x0D33 ? tq_maxtex : 0; return; } glGetIntegerv(pname, p); }
           static const uint8_t *WINAPI w_glGetString(U name) { GLT("glGetString"); return glGetString(name); }
           static void WINAPI w_glReadPixels(I x, I y, I w, I h, U fmt, U type, void *px) { GLT("glReadPixels"); glReadPixels(x, y, w, h, fmt, type, px); }
-          static void WINAPI w_glTexSubImage2D(U t, I lv, I xo, I yo, I w, I h, U fmt, U type, const void *px) { GLT("glTexSubImage2D"); tex_check("glTexSubImage2D", w, h, fmt); glTexSubImage2D(t, lv, xo, yo, w, h, fmt, type, px); }
+          static void WINAPI w_glTexSubImage2D(U t, I lv, I xo, I yo, I w, I h, U fmt, U type, const void *px) { GLT("glTexSubImage2D"); if (noctx()) { TexOp o = { .op = TQ_SUB, .target = t, .tex = tq_bound, .level = lv, .x = xo, .y = yo, .w = w, .h = h, .format = fmt, .type = type }; tq_push(o, px, tq_bytes(w, h, fmt, type)); return; } glTexSubImage2D(t, lv, xo, yo, w, h, fmt, type, px); }
           static void WINAPI w_glVertex2i(I x, I y) { GLT("glVertex2i"); glVertex2i(x, y); }
           static U WINAPI w_wglShareLists(U a, U b) { (void)a; (void)b; return 1; }
           static U WINAPI w_wglSwapBuffers(U hdc) { return w_SwapBuffers(hdc); }
@@ -2333,7 +2429,7 @@ jobs:
       - name: Upload binary hasil compile
         uses: actions/upload-artifact@v4
         with:
-          name: luxor1-loader-x86-binary-v2
+          name: luxor1-loader-x86-binary-v3
           path: |
             out_loader
             out_loader_dry
@@ -2344,7 +2440,7 @@ jobs:
 
       - name: Summary
         run: |
-          echo "## Hasil test luxor1_loader v2" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Hasil test luxor1_loader v3" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Target: semua modul Luxor 1 termuat, kosong=0 di baris TOTAL import." >> "$GITHUB_STEP_SUMMARY"
           echo "Lihat log step 'Jalankan --dry terhadap Luxor3.exe asli' utk konfirmasi." >> "$GITHUB_STEP_SUMMARY"
