@@ -1,1 +1,2199 @@
+name: Test luxor1_loader v1 (Luxor 1 - loader DLL PE + relokasi + shim MSVCRT/INI, base dari luxor_loader v20) - compile + dry-run
 
+# Luxor 1 (MumboJumbo 2005): Luxor.exe + 16 DLL game (core, gfx2d, gfx2d_ogl, ui2, snd3d, ...).
+# Dibangun di atas luxor_loader v20 (Luxor 3). Tambahan utama v1:
+#  - loader DLL PE: base relocation, tabel export (nama+ordinal), DllMain berurutan
+#  - MSVCRT dinamis (58 fungsi), INI (GetPrivateProfile*), KERNEL32/USER32/GDI32/WINMM tambahan
+#  - dsetup/crash/luxorres/fmod diganti shim native; gfx2d_dx8/dd7 digagalkan -> pakai gfx2d_ogl
+#
+# Cara pakai:
+# 1. Commit sebagai .github/workflows/test-luxor1-loader.yml
+# 2. Taruh SELURUH isi folder Luxor ke repo di folder game/ (game/Luxor.exe, game/core.dll, game/data/...)
+# 3. Run workflow manual di tab Actions; baca log step "Jalankan --dry" (daftar [kosong] = shim yang masih kurang)
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  test-loader:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo (supaya game/Luxor.exe yang sudah di-commit ikut terbaca)
+        uses: actions/checkout@v4
+
+      - name: Install gcc multilib + SDL2 + GL + mixer dev (i386) untuk compile -m32
+        timeout-minutes: 5
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
+          sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 \
+            libgl1-mesa-dev:i386 libsdl2-mixer-dev:i386 pkg-config
+
+      - name: "Tulis source luxor_loader.c (v7: +fmod via SDL2_mixer)"
+        run: |
+          mkdir -p src
+          cat > src/luxor1_loader.c <<'LUXOR_LOADER_EOF'
+          /*
+           * luxor_loader.c - kerangka loader PE32 (x86) untuk Luxor.exe, tanpa Wine.
+           *
+           * Dibuild sebagai program Linux x86 32-bit (gcc -m32). Jalan native di PC x86
+           * dan (rencananya) di bawah box86 di handheld. Loader memetakan exe di
+           * ImageBase aslinya (0x400000), mengisi IAT dengan shim stdcall, menyiapkan
+           * TEB/PEB minimal lewat segmen FS, lalu melompat ke entry point exe.
+           *
+           * Status: KERANGKA. Yang ada: PE mapper, resolusi IAT, KERNEL32 (semua 103
+           * fungsi yang diimpor exe), sebagian ADVAPI32/SHFolder/d3d8, TEB/PEB, handler
+           * SIGSEGV. Yang belum: USER32, GDI32, OPENGL32, fmod (import yang belum ada
+           * akan abort dengan pesan jelas saat pertama dipanggil).
+           *
+           * Mode -DDRYRUN (atau build non-i386): hanya memetakan, mem-parse import, dan
+           * melaporkan fungsi mana yang sudah/belum punya shim. Tidak menjalankan kode.
+           */
+          #define _GNU_SOURCE
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <stdarg.h>
+          #include <math.h>
+          #include <errno.h>
+          #include <ctype.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <dirent.h>
+          #include <fnmatch.h>
+          #include <limits.h>
+          #include <time.h>
+          #include <signal.h>
+          #include <pthread.h>
+          #include <malloc.h>
+          #include <libgen.h>
+          #include <sys/mman.h>
+          #include <sys/stat.h>
+          #include <sys/time.h>
+          #include <sys/syscall.h>
+
+          #if defined(__i386__) && !defined(DRYRUN)
+          #define CAN_EXEC 1
+          #include <asm/ldt.h>
+          #include <ucontext.h>
+          #include <SDL2/SDL.h>
+          #endif
+          #ifdef __i386__
+          #define WINAPI __attribute__((stdcall))
+          #else
+          #define WINAPI
+          #endif
+          #ifndef MAP_FIXED_NOREPLACE
+          #define MAP_FIXED_NOREPLACE 0x100000
+          #endif
+
+          typedef uint32_t U;
+          typedef int32_t  I;
+
+          /* ---- Luxor 1: forward declaration loader modul (diimplementasi di bagian "Loader modul PE") ---- */
+          static U mod_handle(const char *n);
+          static U mod_loadlib(const char *n);
+          static void *mod_getproc(U mod, const char *name);
+          static int mod_filename(U mod, char *buf, U size);
+          static int in_game_code(U eip);
+          static void crash_where(U eip);
+          static void run_inits(void);
+
+
+          static int g_trace;
+          #define TR(...) do { if (g_trace) { fprintf(stderr, "[ll] " __VA_ARGS__); } } while (0)
+
+          /* ------------------------------------------------------------------ */
+          /* State global                                                        */
+          /* ------------------------------------------------------------------ */
+          static char  g_root[PATH_MAX];      /* "C:\" dipetakan ke sini            */
+          static char  g_exe_base[64] = "Luxor.exe";
+          static char  g_cmdline[1024];
+          static U     g_image_base = 0x400000;
+          static void *g_peb;
+          static __thread U t_err;
+          static __thread U t_tls[64];
+          static int   g_tls_next;
+
+          /* ------------------------------------------------------------------ */
+          /* Handle table (file, thread, mutex, find)                            */
+          /* ------------------------------------------------------------------ */
+          enum { H_FREE, H_FD, H_THREAD, H_MUTEX, H_FIND };
+          typedef struct { int kind; int fd; void *ptr; } Hd;
+          static Hd g_h[1024];
+          static pthread_mutex_t g_hm = PTHREAD_MUTEX_INITIALIZER;
+          #define INVALID_HANDLE 0xFFFFFFFFu
+
+          static U h_alloc(int kind, int fd, void *ptr) {
+              pthread_mutex_lock(&g_hm);
+              for (int i = 4; i < 1024; i++) if (g_h[i].kind == H_FREE) {
+                  g_h[i].kind = kind; g_h[i].fd = fd; g_h[i].ptr = ptr;
+                  pthread_mutex_unlock(&g_hm);
+                  return (U)(i * 4);
+              }
+              pthread_mutex_unlock(&g_hm);
+              return INVALID_HANDLE;
+          }
+          static Hd *h_get(U h) {
+              U i = h / 4;
+              if ((h & 3) || i == 0 || i >= 1024 || g_h[i].kind == H_FREE) return NULL;
+              return &g_h[i];
+          }
+          static void h_free(U h) { Hd *p = h_get(h); if (p) { p->kind = H_FREE; p->fd = -1; p->ptr = NULL; } }
+
+          /* ------------------------------------------------------------------ */
+          /* Path Windows -> Linux. "C:\x" -> <root>/x, '\' -> '/', case-insens. */
+          /* ------------------------------------------------------------------ */
+          static void ci_resolve(char *path) {
+              if (access(path, F_OK) == 0) return;
+              char out[PATH_MAX]; size_t o = 0; const char *p = path;
+              if (*p == '/') { out[o++] = '/'; p++; }
+              while (*p) {
+                  char comp[256]; size_t c = 0;
+                  while (*p && *p != '/' && c < 255) comp[c++] = *p++;
+                  comp[c] = 0;
+                  while (*p == '/') p++;
+                  if (!c) continue;
+                  char cand[PATH_MAX];
+                  snprintf(cand, sizeof cand, "%.*s%s", (int)o, out, comp);
+                  if (access(cand, F_OK) != 0) {
+                      char dir[PATH_MAX];
+                      if (o == 0) strcpy(dir, "."); else { memcpy(dir, out, o); dir[o] = 0; }
+                      DIR *d = opendir(dir);
+                      if (d) {
+                          struct dirent *e;
+                          while ((e = readdir(d))) if (!strcasecmp(e->d_name, comp)) { strncpy(comp, e->d_name, 255); break; }
+                          closedir(d);
+                      }
+                  }
+                  size_t cl = strlen(comp);
+                  if (o + cl + 2 >= PATH_MAX) break;
+                  memcpy(out + o, comp, cl); o += cl;
+                  if (*p) out[o++] = '/';
+              }
+              out[o] = 0;
+              strcpy(path, out);
+          }
+          static void wpath(const char *in, char *out) {
+              char tmp[PATH_MAX];
+              if (isalpha((unsigned char)in[0]) && in[1] == ':') snprintf(tmp, sizeof tmp, "%s/%s", g_root, in + 2);
+              else snprintf(tmp, sizeof tmp, "%s", in);
+              for (char *q = tmp; *q; q++) if (*q == '\\') *q = '/';
+              strcpy(out, tmp);
+              ci_resolve(out);
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* KERNEL32: error, proses, modul                                      */
+          /* ------------------------------------------------------------------ */
+          static U WINAPI w_GetLastError(void) { return t_err; }
+          static void WINAPI w_SetLastError(U e) { t_err = e; }
+          #ifdef CAN_EXEC
+          /* ------------------------------------------------------------------ */
+          /* SEH Win32 (x86): rantai handler di fs:[0]                           */
+          /* ------------------------------------------------------------------ */
+          /* rec = EXCEPTION_RECORD (20 dword), ctx = CONTEXT x86 (0x2CC byte) */
+          typedef int (*SehFn)(U *rec, U *frame, U *ctx, U *dc);
+          static __thread U t_rec[20];
+          static __thread U t_ctx[0x2CC / 4];
+
+          static U seh_head(void) { U v; __asm__ volatile("movl %%fs:0, %0" : "=r"(v)); return v; }
+          static void seh_set_head(U v) { __asm__ volatile("movl %0, %%fs:0" :: "r"(v) : "memory"); }
+
+          /* 1 = ada handler yang minta lanjutkan eksekusi, 0 = tidak ada yang menangani.
+             Kalau filter memilih EXECUTE_HANDLER, handler tidak pernah kembali ke sini. */
+          static int seh_dispatch(U *rec, U *ctx) {
+              for (U f = seh_head(); f != 0xFFFFFFFFu && f; f = ((U *)(uintptr_t)f)[0]) {
+                  U *frame = (U *)(uintptr_t)f; U dc = 0;
+                  SehFn h = (SehFn)(uintptr_t)frame[1];
+                  TR("SEH: kode=0x%08x frame=%08x handler=%08x\n", rec[0], f, frame[1]);
+                  int d = h(rec, frame, ctx, &dc);
+                  TR("SEH: handler balikin %d\n", d);
+                  if (d == 0) return 1;
+              }
+              return 0;
+          }
+
+          __attribute__((force_align_arg_pointer))
+          static void WINAPI w_RtlUnwind(void *target, void *target_ip, U *rec, U retval) {
+              (void)target_ip; (void)retval;
+              U local[20] = { 0xC0000027u }; U ctx[0x2CC / 4] = { 0x10007u };
+              if (!rec) rec = local;
+              rec[1] |= target ? 2u : 6u; /* UNWINDING (+EXIT_UNWIND) */
+              U f = seh_head();
+              while (f != 0xFFFFFFFFu && f && f != (U)(uintptr_t)target) {
+                  U *frame = (U *)(uintptr_t)f; U next = frame[0], dc = 0;
+                  ((SehFn)(uintptr_t)frame[1])(rec, frame, ctx, &dc);
+                  seh_set_head(next); f = next;
+              }
+          }
+
+          __attribute__((force_align_arg_pointer))
+          static void WINAPI w_RaiseException(U code, U fl, U n, const U *args) {
+              U rec[20] = { code, fl & 1u }; U ctx[0x2CC / 4] = { 0x10007u };
+              rec[3] = (U)(uintptr_t)__builtin_return_address(0);
+              if (args) { rec[4] = n > 15 ? 15 : n; for (U i = 0; i < rec[4]; i++) rec[5 + i] = args[i]; }
+              ctx[0xB8 / 4] = rec[3];
+              if (seh_dispatch(rec, ctx)) return;
+              fprintf(stderr, "[ll] RaiseException 0x%08x tidak ditangani\n", code); fflush(NULL); _exit(98);
+          }
+
+          /* Muat ulang register dari CONTEXT lalu lanjutkan kode game. */
+          __attribute__((noreturn)) static void seh_resume(U *ctx) {
+              __asm__ volatile(
+                  "movl 0xC4(%%eax), %%esp\n\t"
+                  "pushl 0xB8(%%eax)\n\t" "pushl 0xC0(%%eax)\n\t" "pushl 0xB0(%%eax)\n\t"
+                  "movl 0x9C(%%eax), %%edi\n\t" "movl 0xA0(%%eax), %%esi\n\t" "movl 0xA4(%%eax), %%ebx\n\t"
+                  "movl 0xA8(%%eax), %%edx\n\t" "movl 0xAC(%%eax), %%ecx\n\t" "movl 0xB4(%%eax), %%ebp\n\t"
+                  "popl %%eax\n\t" "popfl\n\t" "ret" :: "a"(ctx));
+              __builtin_unreachable();
+          }
+
+          /* Dijalankan SETELAH signal handler kembali, di stack game (di bawah ESP). */
+          __attribute__((used, force_align_arg_pointer, noreturn)) static void seh_from_fault(void) {
+              if (seh_dispatch(t_rec, t_ctx)) seh_resume(t_ctx);
+              fprintf(stderr, "[ll] exception di eip=%08x tidak ditangani\n", t_rec[3]); fflush(NULL); _exit(139);
+          }
+          /* esp diratakan dulu, baru call: stack game belum tentu rata 16 byte */
+          __attribute__((naked)) static void seh_entry(void) {
+              __asm__("andl $-16, %esp\n\t" "cld\n\t" "call seh_from_fault");
+          }
+
+          /* Dipanggil dari signal handler: simpan state fault, belokkan EIP ke seh_entry.
+             Tidak menulis apa pun ke stack game (frame sinyal ada di situ). */
+          static void seh_redirect(greg_t *r, U fault_addr) {
+              memset(t_rec, 0, sizeof t_rec); memset(t_ctx, 0, sizeof t_ctx);
+              t_rec[0] = 0xC0000005u; t_rec[3] = (U)r[REG_EIP]; t_rec[4] = 2;
+              t_rec[5] = (r[REG_ERR] & 2) ? 1 : 0; t_rec[6] = fault_addr;
+              U *c = t_ctx; c[0] = 0x10007u;
+              c[0x8C/4] = r[REG_GS]; c[0x90/4] = r[REG_FS]; c[0x94/4] = r[REG_ES]; c[0x98/4] = r[REG_DS];
+              c[0x9C/4] = r[REG_EDI]; c[0xA0/4] = r[REG_ESI]; c[0xA4/4] = r[REG_EBX]; c[0xA8/4] = r[REG_EDX];
+              c[0xAC/4] = r[REG_ECX]; c[0xB0/4] = r[REG_EAX]; c[0xB4/4] = r[REG_EBP]; c[0xB8/4] = r[REG_EIP];
+              c[0xBC/4] = r[REG_CS]; c[0xC0/4] = r[REG_EFL]; c[0xC4/4] = r[REG_ESP]; c[0xC8/4] = r[REG_SS];
+              r[REG_EIP] = (greg_t)(uintptr_t)seh_entry;
+          }
+          #else
+          static void WINAPI w_RtlUnwind(void *a, void *b, void *c, void *d) { (void)a;(void)b;(void)c;(void)d; fprintf(stderr, "[ll] RtlUnwind dipanggil (belum didukung)\n"); }
+          static void WINAPI w_RaiseException(U code, U fl, U n, void *args) { (void)fl;(void)n;(void)args; fprintf(stderr, "[ll] RaiseException 0x%08x\n", code); fflush(NULL); _exit(98); }
+          #endif
+          static U WINAPI w_TerminateProcess(U h, U code) { (void)h; fflush(NULL); _exit((int)code); }
+          static void WINAPI w_ExitProcess(U code) { fflush(NULL); _exit((int)code); }
+          static U WINAPI w_GetCurrentProcess(void) { return 0xFFFFFFFFu; }
+          static U WINAPI w_GetCurrentProcessId(void) { return (U)getpid(); }
+          static U WINAPI w_GetCurrentThreadId(void) { return (U)syscall(SYS_gettid); }
+          static U WINAPI w_UnhandledExceptionFilter(void *p) { (void)p; return 0; }
+          static void *WINAPI w_SetUnhandledExceptionFilter(void *p) { (void)p; return NULL; }
+          static U WINAPI w_IsDebuggerPresent(void) { return 0; }
+          static U WINAPI w_IsProcessorFeaturePresent(U f) { return f == 3 || f == 6 || f == 10; } /* MMX, SSE, SSE2 */
+          static void WINAPI w_OutputDebugStringA(const char *s) { fprintf(stderr, "[dbg] %s", s); }
+          static U WINAPI w_GetVersionExA(U *v) { /* OSVERSIONINFOA: Windows XP 5.1.2600 */
+              if (v[0] < 148) return 0;
+              v[1] = 5; v[2] = 1; v[3] = 2600; v[4] = 2; ((char *)v)[20] = 0; return 1; }
+          static void WINAPI w_GetStartupInfoA(U *p) { memset(p, 0, 68); p[0] = 68; }
+          static const char *WINAPI w_GetCommandLineA(void) { return g_cmdline; }
+
+          /* v1 (Luxor 1): modul/DLL ditangani loader modul PE (mod_*), bukan lagi daftar DLL palsu saja. */
+          static const char *k_dlls[] = { "kernel32","user32","gdi32","advapi32","opengl32","msvcrt","winmm","shell32","version",
+                                          "ole32","oleaut32","wininet","ws2_32","wsock32","msacm32","ddraw","d3d8","shfolder",
+                                          "fmod","dsetup","crash","luxorres" };
+          static int known_dll(const char *n) {
+              char b[64]; const char *s = strrchr(n, '\\'); if (!s) s = strrchr(n, '/'); s = s ? s + 1 : n;
+              size_t l = strlen(s); if (l >= sizeof b) return -1;
+              for (size_t i = 0; i <= l; i++) b[i] = (char)tolower((unsigned char)s[i]);
+              if (l > 4 && !strcmp(b + l - 4, ".dll")) b[l - 4] = 0;
+              for (unsigned i = 0; i < sizeof k_dlls / sizeof *k_dlls; i++) if (!strcmp(b, k_dlls[i])) return (int)i;
+              return -1;
+          }
+          typedef struct { const char *name; void *fn; } Shim;
+          extern Shim g_shims[];
+          static void *shim_lookup(const char *name) {
+              for (Shim *s = g_shims; s->name; s++) if (!strcmp(s->name, name)) return s->fn;
+              return NULL;
+          }
+          static U WINAPI w_GetModuleHandleA(const char *n) { return mod_handle(n); }
+          static U WINAPI w_LoadLibraryA(const char *n) { return mod_loadlib(n); }
+          static U WINAPI w_FreeLibrary(U h) { (void)h; return 1; }
+          static void *WINAPI w_GetProcAddress(U mod, const char *name) { return mod_getproc(mod, name); }
+          static U WINAPI w_GetModuleFileNameA(U mod, char *buf, U size) {
+              char tmp[96]; if (!mod_filename(mod, tmp, sizeof tmp)) snprintf(tmp, sizeof tmp, "C:\\%s", g_exe_base);
+              U n = (U)strlen(tmp); if (n >= size) n = size ? size - 1 : 0;
+              memcpy(buf, tmp, n); if (size) buf[n] = 0; return n;
+          }
+
+
+          /* ------------------------------------------------------------------ */
+          /* KERNEL32: memori                                                    */
+          /* ------------------------------------------------------------------ */
+          static U WINAPI w_HeapCreate(U o, U i, U m) { (void)o;(void)i;(void)m; return 0x00010000u; }
+          static U WINAPI w_GetProcessHeap(void) { return 0x00010000u; }
+          static U WINAPI w_HeapDestroy(U h) { (void)h; return 1; }
+          static void *WINAPI w_HeapAlloc(U h, U fl, U sz) { (void)h; return (fl & 8) ? calloc(1, sz ? sz : 1) : malloc(sz ? sz : 1); }
+          static void *WINAPI w_HeapReAlloc(U h, U fl, void *p, U sz) {
+              (void)h; size_t old = p ? malloc_usable_size(p) : 0;
+              void *n = realloc(p, sz ? sz : 1);
+              if (n && (fl & 8) && sz > old) memset((char *)n + old, 0, sz - old);
+              return n;
+          }
+          static U WINAPI w_HeapFree(U h, U fl, void *p) { (void)h;(void)fl; free(p); return 1; }
+          static U WINAPI w_HeapSize(U h, U fl, void *p) { (void)h;(void)fl; return p ? (U)malloc_usable_size(p) : 0xFFFFFFFFu; }
+
+          typedef struct { void *base; size_t len; } Region;
+          static Region g_reg[256];
+          static pthread_mutex_t g_rm = PTHREAD_MUTEX_INITIALIZER;
+          static void *WINAPI w_VirtualAlloc(void *addr, U size, U type, U prot) {
+              size = (size + 4095u) & ~4095u;
+              if ((type & 0x2000) || !addr) {
+                  int pr = PROT_READ | PROT_WRITE | ((prot & 0xF0) ? PROT_EXEC : 0);
+                  void *p = mmap(addr, size, pr, MAP_PRIVATE | MAP_ANONYMOUS | (addr ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+                  if (p == MAP_FAILED || (addr && p != addr)) { if (p != MAP_FAILED) munmap(p, size); t_err = 8; return NULL; }
+                  pthread_mutex_lock(&g_rm);
+                  for (int i = 0; i < 256; i++) if (!g_reg[i].base) { g_reg[i].base = p; g_reg[i].len = size; break; }
+                  pthread_mutex_unlock(&g_rm);
+                  return p;
+              }
+              return addr; /* commit di dalam reservasi yang sudah di-mmap */
+          }
+          static U WINAPI w_VirtualFree(void *addr, U size, U type) {
+              if (type & 0x8000) {
+                  pthread_mutex_lock(&g_rm);
+                  for (int i = 0; i < 256; i++) if (g_reg[i].base == addr) { munmap(addr, g_reg[i].len); g_reg[i].base = NULL; break; }
+                  pthread_mutex_unlock(&g_rm);
+              } else if (size) madvise(addr, size, MADV_DONTNEED);
+              return 1;
+          }
+
+          /* TLS Win32 (indeks slot, per-thread) */
+          static U WINAPI w_TlsAlloc(void) { int i = __sync_fetch_and_add(&g_tls_next, 1); return i < 64 ? (U)i : 0xFFFFFFFFu; }
+          static U WINAPI w_TlsFree(U i) { (void)i; return 1; }
+          static U WINAPI w_TlsGetValue(U i) { t_err = 0; return i < 64 ? t_tls[i] : 0; }
+          static U WINAPI w_TlsSetValue(U i, U v) { if (i >= 64) return 0; t_tls[i] = v; return 1; }
+
+          static I WINAPI w_InterlockedExchange(volatile I *p, I v) { return __sync_lock_test_and_set(p, v); }
+          static I WINAPI w_InterlockedIncrement(volatile I *p) { return __sync_add_and_fetch(p, 1); }
+          static I WINAPI w_InterlockedDecrement(volatile I *p) { return __sync_sub_and_fetch(p, 1); }
+
+          /* ------------------------------------------------------------------ */
+          /* KERNEL32: file I/O                                                  */
+          /* ------------------------------------------------------------------ */
+          static U WINAPI w_GetStdHandle(I n) { return n == -10 ? 4 : n == -11 ? 8 : n == -12 ? 12 : INVALID_HANDLE; }
+          static U WINAPI w_SetStdHandle(I n, U h) { (void)n;(void)h; return 1; }
+          static U WINAPI w_GetFileType(U h) { Hd *p = h_get(h); if (!p) return 0; return p->fd <= 2 ? 2 : 1; }
+          static U WINAPI w_SetHandleCount(U n) { return n; }
+
+          static U WINAPI w_CreateFileA(const char *name, U acc, U share, void *sa, U disp, U fl, U tmpl) {
+              (void)share;(void)sa;(void)fl;(void)tmpl;
+              char p[PATH_MAX]; wpath(name, p);
+              int fl2 = (acc & 0x40000000u) ? ((acc & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
+              switch (disp) { case 1: fl2 |= O_CREAT | O_EXCL; break; case 2: fl2 |= O_CREAT | O_TRUNC; break;
+                              case 4: fl2 |= O_CREAT; break; case 5: fl2 |= O_TRUNC; break; default: break; }
+              int fd = open(p, fl2, 0644);
+              TR("CreateFileA(%s) -> %s fd=%d\n", p, fd >= 0 ? "ok" : strerror(errno), fd);
+              if (fd < 0) { t_err = errno == ENOENT ? 2 : errno == EEXIST ? 80 : errno == EACCES ? 5 : 3; return INVALID_HANDLE; }
+              return h_alloc(H_FD, fd, NULL);
+          }
+          static U WINAPI w_CreateFileW(const uint16_t *name, U acc, U share, void *sa, U disp, U fl, U tmpl) {
+              char a[PATH_MAX]; size_t i = 0; for (; name[i] && i < sizeof a - 1; i++) a[i] = name[i] > 255 ? '?' : (char)name[i]; a[i] = 0;
+              return w_CreateFileA(a, acc, share, sa, disp, fl, tmpl);
+          }
+          static U WINAPI w_CloseHandle(U h) {
+              Hd *p = h_get(h); if (!p) { t_err = 6; return 0; }
+              if (p->kind == H_FD && p->fd > 2) close(p->fd);
+              if (p->kind == H_MUTEX) free(p->ptr);
+              if (p->kind == H_FD && p->fd <= 2) return 1;
+              h_free(h); return 1;
+          }
+          static U WINAPI w_ReadFile(U h, void *buf, U n, U *rd, void *ov) {
+              (void)ov; Hd *p = h_get(h); if (!p || p->kind != H_FD) { t_err = 6; return 0; }
+              ssize_t r = read(p->fd, buf, n); if (r < 0) { t_err = 5; return 0; }
+              if (rd) *rd = (U)r; return 1;
+          }
+          static U WINAPI w_WriteFile(U h, const void *buf, U n, U *wr, void *ov) {
+              (void)ov; Hd *p = h_get(h); if (!p || p->kind != H_FD) { t_err = 6; return 0; }
+              ssize_t r = write(p->fd, buf, n); if (r < 0) { t_err = 5; return 0; }
+              if (wr) *wr = (U)r; return 1;
+          }
+          static U WINAPI w_WriteConsoleA(U h, const void *buf, U n, U *wr, void *res) { (void)h;(void)res; ssize_t r = write(1, buf, n); if (wr) *wr = r < 0 ? 0 : (U)r; return 1; }
+          static U WINAPI w_WriteConsoleW(U h, const void *buf, U n, U *wr, void *res) { (void)h;(void)buf;(void)res; if (wr) *wr = n; return 1; }
+          static U WINAPI w_GetConsoleMode(U h, U *m) { (void)h;(void)m; return 0; }
+          static U WINAPI w_SetFilePointer(U h, I lo, I *hi, U method) {
+              Hd *p = h_get(h); if (!p || p->kind != H_FD) { t_err = 6; return 0xFFFFFFFFu; }
+              int64_t off = hi ? (((int64_t)*hi << 32) | (uint32_t)lo) : (int64_t)lo;
+              off_t r = lseek(p->fd, (off_t)off, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
+              if (r < 0) { t_err = 87; return 0xFFFFFFFFu; }
+              if (hi) *hi = (I)((int64_t)r >> 32);
+              return (U)(uint32_t)r;
+          }
+          static U WINAPI w_SetEndOfFile(U h) { Hd *p = h_get(h); if (!p) return 0; return ftruncate(p->fd, lseek(p->fd, 0, SEEK_CUR)) == 0; }
+          static U WINAPI w_FlushFileBuffers(U h) { Hd *p = h_get(h); if (p && p->fd > 2) fsync(p->fd); return 1; }
+          static U WINAPI w_GetFileAttributesA(const char *n) {
+              char p[PATH_MAX]; struct stat st; wpath(n, p);
+              if (stat(p, &st)) { t_err = 2; return 0xFFFFFFFFu; }
+              return S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+          }
+          static U WINAPI w_CreateDirectoryA(const char *n, void *sa) {
+              (void)sa; char p[PATH_MAX]; wpath(n, p);
+              if (mkdir(p, 0755)) { t_err = errno == EEXIST ? 183 : 3; return 0; }
+              return 1;
+          }
+          static U WINAPI w_GetCurrentDirectoryA(U size, char *buf) {
+              const char *s = "C:\\"; U n = 3; if (size <= n) return n + 1; memcpy(buf, s, n + 1); return n;
+          }
+
+          /* FindFirstFile / FindNextFile (WIN32_FIND_DATAA = 320 byte) */
+          typedef struct { DIR *d; char dir[PATH_MAX]; char pat[260]; } FindCtx;
+          static void ft_from_unix(time_t t, U *ft) {
+              uint64_t v = ((uint64_t)t + 11644473600ull) * 10000000ull; ft[0] = (U)v; ft[1] = (U)(v >> 32);
+          }
+          static int find_fill(FindCtx *c, U *fd) {
+              struct dirent *e;
+              while ((e = readdir(c->d))) {
+                  if (fnmatch(c->pat, e->d_name, FNM_CASEFOLD)) continue;
+                  char full[PATH_MAX * 2]; struct stat st;
+                  snprintf(full, sizeof full, "%s/%s", c->dir, e->d_name);
+                  if (stat(full, &st)) continue;
+                  memset(fd, 0, 320);
+                  fd[0] = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+                  ft_from_unix(st.st_mtime, fd + 1); ft_from_unix(st.st_mtime, fd + 3); ft_from_unix(st.st_mtime, fd + 5);
+                  fd[7] = (U)((uint64_t)st.st_size >> 32); fd[8] = (U)st.st_size;
+                  strncpy((char *)(fd + 11), e->d_name, 259);
+                  return 1;
+              }
+              return 0;
+          }
+          static U WINAPI w_FindFirstFileA(const char *pat, U *fd) {
+              char p[PATH_MAX]; snprintf(p, sizeof p, "%s", pat);
+              for (char *q = p; *q; q++) if (*q == '\\') *q = '/';
+              char *slash = strrchr(p, '/'); char dirw[PATH_MAX]; char patt[260];
+              if (slash) { *slash = 0; snprintf(dirw, sizeof dirw, "%s", p[0] ? p : "/"); snprintf(patt, sizeof patt, "%s", slash + 1); }
+              else { strcpy(dirw, "."); snprintf(patt, sizeof patt, "%s", p); }
+              char dirr[PATH_MAX]; wpath(dirw, dirr);
+              if (!strcmp(patt, "*.*")) strcpy(patt, "*");
+              DIR *d = opendir(dirr); if (!d) { t_err = 3; return INVALID_HANDLE; }
+              FindCtx *c = calloc(1, sizeof *c); c->d = d; snprintf(c->dir, sizeof c->dir, "%s", dirr); snprintf(c->pat, sizeof c->pat, "%s", patt);
+              if (!find_fill(c, fd)) { closedir(d); free(c); t_err = 2; return INVALID_HANDLE; }
+              return h_alloc(H_FIND, -1, c);
+          }
+          static U WINAPI w_FindNextFileA(U h, U *fd) {
+              Hd *p = h_get(h); if (!p || p->kind != H_FIND) { t_err = 6; return 0; }
+              if (!find_fill(p->ptr, fd)) { t_err = 18; return 0; }
+              return 1;
+          }
+          static U WINAPI w_FindClose(U h) {
+              Hd *p = h_get(h); if (!p || p->kind != H_FIND) return 0;
+              FindCtx *c = p->ptr; closedir(c->d); free(c); h_free(h); return 1;
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* KERNEL32: waktu                                                     */
+          /* ------------------------------------------------------------------ */
+          static void WINAPI w_GetSystemTimeAsFileTime(U *ft) {
+              struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+              uint64_t v = ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)ts.tv_nsec / 100;
+              ft[0] = (U)v; ft[1] = (U)(v >> 32);
+          }
+          static void st_fill(uint16_t *st, const struct tm *tm, int ms) {
+              st[0] = (uint16_t)(tm->tm_year + 1900); st[1] = (uint16_t)(tm->tm_mon + 1); st[2] = (uint16_t)tm->tm_wday;
+              st[3] = (uint16_t)tm->tm_mday; st[4] = (uint16_t)tm->tm_hour; st[5] = (uint16_t)tm->tm_min; st[6] = (uint16_t)tm->tm_sec; st[7] = (uint16_t)ms;
+          }
+          static void WINAPI w_GetLocalTime(uint16_t *st) {
+              struct timeval tv; gettimeofday(&tv, NULL); struct tm tm; time_t t = tv.tv_sec; localtime_r(&t, &tm); st_fill(st, &tm, tv.tv_usec / 1000);
+          }
+          static U WINAPI w_FileTimeToSystemTime(const U *ft, uint16_t *st) {
+              uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; time_t t = (time_t)(v / 10000000ull - 11644473600ull);
+              struct tm tm; gmtime_r(&t, &tm); st_fill(st, &tm, (int)((v / 10000ull) % 1000)); return 1;
+          }
+          static U WINAPI w_FileTimeToLocalFileTime(const U *ft, U *out) {
+              uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; time_t t = (time_t)(v / 10000000ull - 11644473600ull);
+              struct tm tm; localtime_r(&t, &tm); v += (uint64_t)tm.tm_gmtoff * 10000000ull; out[0] = (U)v; out[1] = (U)(v >> 32); return 1;
+          }
+          static U WINAPI w_GetTimeZoneInformation(void *tz) { memset(tz, 0, 172); return 0; }
+          static U WINAPI w_GetTickCount(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (U)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000); }
+          static U WINAPI w_QueryPerformanceCounter(int64_t *c) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); *c = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; return 1; }
+          static U WINAPI w_QueryPerformanceFrequency(int64_t *f) { *f = 1000000000ll; return 1; }
+          static void WINAPI w_Sleep(U ms) { usleep(ms * 1000u); }
+
+          /* ------------------------------------------------------------------ */
+          /* KERNEL32: sinkronisasi dan thread                                   */
+          /* ------------------------------------------------------------------ */
+          static pthread_mutex_t *cs_get(U *cs) {
+              if (!cs[0]) {
+                  pthread_mutex_t *m = malloc(sizeof *m); pthread_mutexattr_t a;
+                  pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(m, &a);
+                  if (!__sync_bool_compare_and_swap(&cs[0], 0, (U)(uintptr_t)m)) { pthread_mutex_destroy(m); free(m); }
+              }
+              return (pthread_mutex_t *)(uintptr_t)cs[0];
+          }
+          static void WINAPI w_InitializeCriticalSection(U *cs) { cs[0] = 0; cs_get(cs); }
+          static void WINAPI w_DeleteCriticalSection(U *cs) { if (cs[0]) { pthread_mutex_destroy((void *)(uintptr_t)cs[0]); free((void *)(uintptr_t)cs[0]); cs[0] = 0; } }
+          static void WINAPI w_EnterCriticalSection(U *cs) { pthread_mutex_lock(cs_get(cs)); }
+          static void WINAPI w_LeaveCriticalSection(U *cs) { pthread_mutex_unlock(cs_get(cs)); }
+          static U WINAPI w_CreateMutexA(void *sa, U owner, const char *name) {
+              (void)sa;(void)owner;(void)name; t_err = 0; /* jangan pernah ERROR_ALREADY_EXISTS */
+              return h_alloc(H_MUTEX, -1, NULL);
+          }
+
+          typedef U (WINAPI *ThreadFn)(void *);
+          typedef struct { ThreadFn fn; void *arg; pthread_t th; volatile int done; U code; } Thr;
+          #ifdef CAN_EXEC
+          static void setup_thread_teb(size_t stack_bytes);
+          #endif
+          static void *thr_tramp(void *a) {
+              Thr *t = a;
+          #ifdef CAN_EXEC
+              setup_thread_teb(1 << 20);
+          #endif
+              t->code = t->fn(t->arg); t->done = 1; return NULL;
+          }
+          static U WINAPI w_CreateThread(void *sa, U stack, ThreadFn fn, void *arg, U flags, U *tid) {
+              (void)sa;
+              if (flags & 4) fprintf(stderr, "[ll] CreateThread CREATE_SUSPENDED diabaikan\n");
+              Thr *t = calloc(1, sizeof *t); t->fn = fn; t->arg = arg;
+              pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, stack > (1u << 20) ? stack : (1u << 20));
+              if (pthread_create(&t->th, &at, thr_tramp, t)) { free(t); t_err = 8; return 0; }
+              pthread_detach(t->th); /* tidak pernah di-join: bebaskan stack saat selesai */
+              if (tid) *tid = 1;
+              return h_alloc(H_THREAD, -1, t);
+          }
+          static U WINAPI w_SetThreadPriority(U h, I p) { (void)h;(void)p; return 1; }
+          static U WINAPI w_TerminateThread(U h, U code) {
+              Hd *p = h_get(h); if (!p || p->kind != H_THREAD) return 0;
+              Thr *t = p->ptr; (void)code; if (!t->done) pthread_cancel(t->th); t->done = 1; return 1;
+          }
+          static U WINAPI w_WaitForMultipleObjects(U n, const U *hs, U all, U ms) {
+              uint64_t waited = 0;
+              for (;;) {
+                  U done = 0, first = 0xFFFFFFFFu;
+                  for (U i = 0; i < n; i++) {
+                      Hd *p = h_get(hs[i]); int sig = !p || p->kind == H_MUTEX || (p->kind == H_THREAD && ((Thr *)p->ptr)->done);
+                      if (sig) { done++; if (first == 0xFFFFFFFFu) first = i; }
+                  }
+                  if (all ? done == n : done > 0) return all ? 0 : first;
+                  if (ms != 0xFFFFFFFFu && waited >= ms) return 0x102; /* WAIT_TIMEOUT */
+                  usleep(1000); waited++;
+              }
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* KERNEL32: string, locale (cukup untuk init CRT locale "C")          */
+          /* ------------------------------------------------------------------ */
+          static void *WINAPI w_GetEnvironmentStrings(void) { static char e[2]; return e; }
+          static void *WINAPI w_GetEnvironmentStringsW(void) { static uint16_t e[2]; return e; }
+          static U WINAPI w_FreeEnvironmentStringsA(void *p) { (void)p; return 1; }
+          static U WINAPI w_FreeEnvironmentStringsW(void *p) { (void)p; return 1; }
+          static U WINAPI w_SetEnvironmentVariableA(const char *a, const char *b) { (void)a;(void)b; return 1; }
+          static U WINAPI w_GetACP(void) { return 1252; }
+          static U WINAPI w_GetOEMCP(void) { return 437; }
+          static U WINAPI w_GetConsoleCP(void) { return 437; }
+          static U WINAPI w_GetConsoleOutputCP(void) { return 437; }
+          static U WINAPI w_IsValidCodePage(U cp) { (void)cp; return 1; }
+          static U WINAPI w_GetCPInfo(U cp, U *info) { (void)cp; memset(info, 0, 20); info[0] = 1; return 1; }
+          static U WINAPI w_GetUserDefaultLCID(void) { return 0x409; }
+          static U WINAPI w_IsValidLocale(U l, U f) { (void)l;(void)f; return 1; }
+          static U WINAPI w_EnumSystemLocalesA(void *cb, U f) { (void)cb;(void)f; return 1; }
+          static I WINAPI w_GetLocaleInfoA(U lcid, U type, char *buf, I n) {
+              (void)lcid; const char *s = type == 0x1004 ? "1252" : type == 0xB ? "437" : NULL;
+              if (!s) { t_err = 87; return 0; }
+              I l = (I)strlen(s) + 1; if (n && n >= l) memcpy(buf, s, l); return l;
+          }
+          static I WINAPI w_GetLocaleInfoW(U lcid, U type, uint16_t *buf, I n) { (void)lcid;(void)type;(void)buf;(void)n; t_err = 87; return 0; }
+          static U ctype1(unsigned c) {
+              U m = 0; if (c > 127) return 0;
+              if (isupper(c)) m |= 0x1; if (islower(c)) m |= 0x2; if (isdigit(c)) m |= 0x4; if (isspace(c)) m |= 0x8;
+              if (ispunct(c)) m |= 0x10; if (iscntrl(c)) m |= 0x20; if (c == ' ' || c == '\t') m |= 0x40;
+              if (isxdigit(c)) m |= 0x80; if (isalpha(c)) m |= 0x100; return m;
+          }
+          static U WINAPI w_GetStringTypeA(U lcid, U type, const char *s, I n, uint16_t *out) {
+              (void)lcid; if (type != 1) return 0; if (n < 0) n = (I)strlen(s) + 1;
+              for (I i = 0; i < n; i++) out[i] = (uint16_t)ctype1((unsigned char)s[i]); return 1;
+          }
+          static U WINAPI w_GetStringTypeW(U type, const uint16_t *s, I n, uint16_t *out) {
+              if (type != 1) return 0; if (n < 0) { n = 0; while (s[n]) n++; n++; }
+              for (I i = 0; i < n; i++) out[i] = (uint16_t)ctype1(s[i]); return 1;
+          }
+          static I WINAPI w_LCMapStringA(U lcid, U fl, const char *s, I n, char *d, I dn) {
+              (void)lcid; if (n < 0) n = (I)strlen(s) + 1; if (!dn) return n; if (dn < n) { t_err = 122; return 0; }
+              for (I i = 0; i < n; i++) { unsigned char c = (unsigned char)s[i]; d[i] = (char)((fl & 0x100) ? tolower(c) : (fl & 0x200) ? toupper(c) : c); }
+              return n;
+          }
+          static I WINAPI w_LCMapStringW(U lcid, U fl, const uint16_t *s, I n, uint16_t *d, I dn) {
+              (void)lcid; if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!dn) return n; if (dn < n) { t_err = 122; return 0; }
+              for (I i = 0; i < n; i++) { uint16_t c = s[i]; d[i] = (c < 128) ? (uint16_t)((fl & 0x100) ? tolower(c) : (fl & 0x200) ? toupper(c) : c) : c; }
+              return n;
+          }
+          static I WINAPI w_CompareStringA(U lcid, U fl, const char *a, I na, const char *b, I nb) {
+              (void)lcid; if (na < 0) na = (I)strlen(a); if (nb < 0) nb = (I)strlen(b);
+              I m = na < nb ? na : nb; int r = (fl & 1) ? strncasecmp(a, b, m) : memcmp(a, b, m);
+              if (!r) r = na - nb; return r < 0 ? 1 : r == 0 ? 2 : 3;
+          }
+          static I WINAPI w_CompareStringW(U lcid, U fl, const uint16_t *a, I na, const uint16_t *b, I nb) {
+              (void)lcid; if (na < 0) { na = 0; while (a[na]) na++; } if (nb < 0) { nb = 0; while (b[nb]) nb++; }
+              I m = na < nb ? na : nb; int r = 0;
+              for (I i = 0; i < m && !r; i++) { int x = a[i], y = b[i]; if (fl & 1) { if (x < 128) x = tolower(x); if (y < 128) y = tolower(y); } r = x - y; }
+              if (!r) r = na - nb; return r < 0 ? 1 : r == 0 ? 2 : 3;
+          }
+          static I WINAPI w_MultiByteToWideChar(U cp, U fl, const char *s, I n, uint16_t *d, I dn) {
+              (void)cp;(void)fl; if (n < 0) n = (I)strlen(s) + 1; if (!dn) return n; if (dn < n) { t_err = 122; return 0; }
+              for (I i = 0; i < n; i++) d[i] = (unsigned char)s[i]; return n;
+          }
+          static I WINAPI w_WideCharToMultiByte(U cp, U fl, const uint16_t *s, I n, char *d, I dn, const char *df, U *ud) {
+              (void)cp;(void)fl;(void)df; if (ud) *ud = 0; if (n < 0) { n = 0; while (s[n]) n++; n++; } if (!dn) return n; if (dn < n) { t_err = 122; return 0; }
+              for (I i = 0; i < n; i++) d[i] = s[i] > 255 ? '?' : (char)s[i]; return n;
+          }
+          static U WINAPI w_FormatMessageA(U fl, const void *src, U id, U lang, char *buf, U n, void *args) {
+              (void)fl;(void)src;(void)id;(void)lang;(void)args; const char *m = "Win32 error"; U l = (U)strlen(m);
+              if (n > l) { memcpy(buf, m, l + 1); return l; } return 0;
+          }
+          static void *WINAPI w_LocalFree(void *p) { (void)p; return NULL; }
+          static U WINAPI w_LCMapDummy(void) { return 0; }
+
+          /* ------------------------------------------------------------------ */
+          /* ADVAPI32, SHFolder, d3d8 (yang ringan)                              */
+          /* ------------------------------------------------------------------ */
+          static U WINAPI w_RegOpenKeyA(U k, const char *s, U *out) { (void)k;(void)s;(void)out; return 2; }
+          static U WINAPI w_RegQueryValueExA(U k, const char *n, U *r, U *t, void *d, U *c) { (void)k;(void)n;(void)r;(void)t;(void)d;(void)c; return 2; }
+          static U WINAPI w_RegCloseKey(U k) { (void)k; return 0; }
+          static void ensure_savedir(void) { char p[PATH_MAX]; snprintf(p, sizeof p, "%s/save", g_root); mkdir(p, 0755); }
+          static U WINAPI w_SHGetFolderPathA(void *hwnd, I csidl, void *tok, U fl, char *path) { (void)hwnd;(void)csidl;(void)tok;(void)fl; ensure_savedir(); strcpy(path, "C:\\save"); return 0; }
+          static U WINAPI w_SHGetSpecialFolderPathA(void *hwnd, char *path, I csidl, I create) { (void)hwnd;(void)csidl;(void)create; ensure_savedir(); strcpy(path, "C:\\save"); return 1; }
+          static void *WINAPI w_Direct3DCreate8(U ver) { TR("Direct3DCreate8(%u) -> NULL\n", ver); return NULL; } /* engine akan lapor "Failed to create DX8 interface" */
+
+          /* ------------------------------------------------------------------ */
+          /* Tabel shim (nama -> alamat). Tambah USER32/GL/fmod di sini.         */
+          /* ------------------------------------------------------------------ */
+
+          /* ------------------------------------------------------------------ */
+          /* USER32 + GDI32: window, input, OpenGL context (backend: SDL2)       */
+          /*                                                                      */
+          /* Luxor.exe pakai Win32 API klasik utk window (CreateWindowExA, dll)  */
+          /* lalu setup OpenGL context lewat GDI32 (ChoosePixelFormat/wglCreate-  */
+          /* Context). Di sini SEMUA diganti dgn SATU window SDL2 + SATU context */
+          /* GL SDL2 yang dibuat sekali di awal; fungsi2 Win32 window management  */
+          /* jadi no-op/placeholder yang hanya menjaga state konsisten agar      */
+          /* game tetap berjalan normal, tanpa benar2 membuat window Win32.      */
+          /* ------------------------------------------------------------------ */
+          #ifdef CAN_EXEC
+          #define GL_GLEXT_PROTOTYPES
+          #include <GL/gl.h>
+          /* v17: rekam 64 panggilan GL terakhir; dicetak oleh handler SIGSEGV. */
+          static const char *g_glring[64];
+          static unsigned g_glcnt;
+          #define GLT(n) (g_glring[g_glcnt++ & 63] = (n))
+          static SDL_Window  *g_win;
+          static SDL_GLContext g_glctx;
+          static int g_glx;   /* v14: context dibuat gl4es sendiri lewat glX (LUXOR_GLX=1) */
+          extern void *glXCreateContext(void *dpy, void *vis, void *share, int direct);
+          extern int   glXMakeCurrent(void *dpy, unsigned long drawable, void *ctx);
+          extern void  glXSwapBuffers(void *dpy, unsigned long drawable);
+          static int g_win_w = 640, g_win_h = 480;   /* ukuran yang diminta game */
+          static int g_scr_w = 640, g_scr_h = 480;   /* ukuran layar asli */
+          static U g_fake_hwnd = 0x00020000u;   /* HWND palsu, konsisten sepanjang proses */
+          static U g_fake_hdc  = 0x00030000u;   /* HDC palsu */
+
+          static void ensure_sdl_window(void) {
+              if (g_win) return;
+              if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+                  fprintf(stderr, "[ll] SDL_Init gagal: %s\n", SDL_GetError()); _exit(96);
+              }
+              SDL_DisplayMode dm;
+              if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) { g_scr_w = dm.w; g_scr_h = dm.h; }
+              fprintf(stderr, "[ll] video driver=%s layar=%dx%d\n", SDL_GetCurrentVideoDriver(), g_scr_w, g_scr_h);
+              /* v12: SDL bikin context lewat gl4es (SDL_VIDEO_GL_DRIVER) -> minta GL desktop (es=0) dulu.   */
+              /* Profil ES (context Mali langsung) = fallback terakhir; gl4es tidak tahu context itu.  */
+              static const struct { int es, r, g, b, a, depth; } cfg[] = {
+                  {0, 8,8,8,8, 24}, {0, 8,8,8,0, 16}, {0, 5,6,5,0, 16}, {1, 8,8,8,8, 24} };
+              if (getenv("LUXOR_GLX")) {
+                  fprintf(stderr, "[ll] mode glX: SDL_CreateWindow (tanpa flag OPENGL)...\n"); fflush(NULL);
+                  g_win = SDL_CreateWindow("Luxor", 0, 0, g_scr_w, g_scr_h, SDL_WINDOW_FULLSCREEN);
+                  fprintf(stderr, "[ll] mode glX: window=%p err=%s\n", (void *)g_win, g_win ? "-" : SDL_GetError()); fflush(NULL);
+                  fprintf(stderr, "[ll] mode glX: glXCreateContext...\n"); fflush(NULL);
+                  void *gc = glXCreateContext(NULL, NULL, NULL, 1);
+                  fprintf(stderr, "[ll] mode glX: ctx=%p, glXMakeCurrent...\n", gc); fflush(NULL);
+                  int mk = gc ? glXMakeCurrent(NULL, 0, gc) : 0;
+                  fprintf(stderr, "[ll] mode glX: MakeCurrent=%d\n", mk); fflush(NULL);
+                  if (gc) { g_glx = 1; g_glctx = (SDL_GLContext)gc; }
+              }
+              for (int i = 0; i < 4 && !g_glctx && !g_glx; i++) {
+                  int ci = getenv("LUXOR_ES_FIRST") ? (i + 3) % 4 : i;
+                  SDL_GL_ResetAttributes();
+                  if (cfg[ci].es) {
+                      SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+                      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+                      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+                  }
+                  SDL_GL_SetAttribute(SDL_GL_RED_SIZE, cfg[ci].r); SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, cfg[ci].g);
+                  SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, cfg[ci].b); SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, cfg[ci].a);
+                  SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, cfg[ci].depth); SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+                  fprintf(stderr, "[ll] cfg %d: SDL_CreateWindow...\n", ci); fflush(NULL);
+                  g_win = SDL_CreateWindow("Luxor", 0, 0, g_scr_w, g_scr_h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+                  fprintf(stderr, "[ll] cfg %d: window=%p\n", ci, (void *)g_win); fflush(NULL);
+                  fprintf(stderr, "[ll] cfg %d: SDL_GL_CreateContext...\n", ci); fflush(NULL);
+                  if (g_win) g_glctx = SDL_GL_CreateContext(g_win);
+                  fprintf(stderr, "[ll] GL cfg %d (es=%d rgba=%d%d%d%d depth=%d): %s\n", ci, cfg[ci].es,
+                          cfg[ci].r, cfg[ci].g, cfg[ci].b, cfg[ci].a, cfg[ci].depth, g_glctx ? "ok" : SDL_GetError());
+                  if (!g_glctx && g_win) { SDL_DestroyWindow(g_win); g_win = NULL; }
+              }
+              if (!g_glctx && !g_glx) { fprintf(stderr, "[ll] semua konfigurasi GL gagal\n"); fflush(NULL); _exit(96); }
+              if (!g_glx) SDL_GL_GetDrawableSize(g_win, &g_scr_w, &g_scr_h);
+              if (!g_glx) SDL_GL_SetSwapInterval(1);
+              { const char *e1 = getenv("SDL_VIDEO_GL_DRIVER");
+                fprintf(stderr, "[ll] SDL_VIDEO_GL_DRIVER=%s ctx=%p cur=%p sdl_glGetString=%p link_glGetString=%p\n",
+                        e1 ? e1 : "(unset)", (void *)g_glctx, (void *)SDL_GL_GetCurrentContext(),
+                        SDL_GL_GetProcAddress("glGetString"), (void *)&glGetString); fflush(NULL); }
+              typedef const unsigned char *(*gs_t)(unsigned);
+              gs_t gs = getenv("LUXOR_NOLINKGL") ? (gs_t)SDL_GL_GetProcAddress("glGetString") : (gs_t)&glGetString;
+              fprintf(stderr, "[ll] panggil glGetString (%s)...\n", getenv("LUXOR_NOLINKGL") ? "SDL/GLES asli" : "link gl4es"); fflush(NULL);
+              const char *rn = (const char *)gs(GL_RENDERER), *ver = (const char *)gs(GL_VERSION);
+              fprintf(stderr, "[ll] GL renderer=%s versi=%s\n", rn ? rn : "(null)", ver ? ver : "(null)");
+              if (getenv("LUXOR_DIAG")) { fprintf(stderr, "[ll] DIAG ok, keluar\n"); fflush(NULL); _exit(0); }
+              TR("SDL window+GLcontext siap (game %dx%d -> layar %dx%d)\n", g_win_w, g_win_h, g_scr_w, g_scr_h);
+          }
+          /* ---- USER32 ---- */
+          static U WINAPI w_LoadIconA(U hinst, const char *name) { (void)hinst;(void)name; return 1; }
+          static U WINAPI w_LoadCursorA(U hinst, const char *name) { (void)hinst;(void)name; return 1; }
+          static U WINAPI w_CreateWindowExA(U exs, const char *cls, const char *name, U style,
+                                             I x, I y, I w, I h, U parent, U menu, U hinst, void *param) {
+              TR("CreateWindowExA(%dx%d)\n", w, h);
+              (void)exs;(void)cls;(void)name;(void)style;(void)x;(void)y;(void)parent;(void)menu;(void)hinst;(void)param;
+              if (w > 0 && h > 0) { g_win_w = w; g_win_h = h; }
+              ensure_sdl_window();
+              return g_fake_hwnd;
+          }
+          static U WINAPI w_DefWindowProcA(U hwnd, U msg, U wp, U lp) { (void)hwnd;(void)msg;(void)wp;(void)lp; return 0; }
+          static U WINAPI w_SetWindowLongA(U hwnd, I idx, I val) { (void)hwnd;(void)idx; return val; }
+          static U WINAPI w_SetWindowPos(U hwnd, U after, I x, I y, I w, I h, U fl) {
+              (void)hwnd;(void)after;(void)x;(void)y;(void)fl; if (w > 0 && h > 0) { g_win_w = w; g_win_h = h; } return 1; }
+          static U WINAPI w_InvalidateRect(U hwnd, const void *r, U erase) { (void)hwnd;(void)r;(void)erase; return 1; }
+          static U WINAPI w_SetForegroundWindow(U hwnd) { (void)hwnd; if (g_win) SDL_RaiseWindow(g_win); return 1; }
+          static U WINAPI w_SetFocus(U hwnd) { (void)hwnd; return 0; }
+          static U WINAPI w_ShowWindow(U hwnd, I cmd) { (void)hwnd;(void)cmd; if (g_win) SDL_ShowWindow(g_win); return 1; }
+          static U WINAPI w_GetDesktopWindow(void) { TR("GetDesktopWindow\n"); return 0x00010000u; }
+          static U WINAPI w_GetDC(U hwnd) { (void)hwnd; TR("GetDC\n"); ensure_sdl_window(); return g_fake_hdc; }
+          static U WINAPI w_FindWindowA(const char *cls, const char *name) { (void)cls;(void)name; return 0; } /* 0 = tidak ketemu */
+          static U WINAPI w_SendMessageA(U hwnd, U msg, U wp, U lp) { (void)hwnd;(void)msg;(void)wp;(void)lp; return 0; }
+          static U WINAPI w_AdjustWindowRectEx(void *r, U style, U menu, U exs) { (void)r;(void)style;(void)menu;(void)exs; return 1; }
+          static U WINAPI w_GetWindowRect(U hwnd, U *r) {
+              (void)hwnd; if (r) { r[0] = 0; r[1] = 0; r[2] = (U)g_win_w; r[3] = (U)g_win_h; } return 1; }
+          static U WINAPI w_GetSystemMetrics(I idx) {
+              TR("GetSystemMetrics(%d)\n", idx);
+              SDL_DisplayMode dm; if (SDL_GetDesktopDisplayMode(0, &dm) != 0) return idx == 0 ? 640 : 480;
+              return idx == 0 ? dm.w : idx == 1 ? dm.h : 0; /* SM_CXSCREEN=0, SM_CYSCREEN=1 */
+          }
+          static U WINAPI w_EnumDisplaySettingsA(const char *dev, U mode, uint8_t *dm) {
+              (void)dev; if (!dm) return 0;
+              static const U res[][2] = { {640,480}, {800,600}, {1024,768} };
+              static int n_log; if (n_log++ < 20) TR("EnumDisplaySettingsA(mode=%u)\n", mode);
+              U w = 640, h = 480, bpp = 32;
+              if (mode < 6) { w = res[mode / 2][0]; h = res[mode / 2][1]; bpp = (mode & 1) ? 32 : 16; }
+              else if (mode < 0xFFFFFFFEu) return 0; /* akhir daftar mode */
+              /* DEVMODEA: dmSize@36 dmFields@40 bpp@104 lebar@108 tinggi@112 flags@116 Hz@120 */
+              uint16_t sz = 124; memcpy(dm + 36, &sz, 2);
+              U v[5] = { bpp, w, h, 0, 60 }, fields = 0x5C0000u;
+              memcpy(dm + 40, &fields, 4); memcpy(dm + 104, v, sizeof v);
+              return 1;
+          }
+          static U WINAPI w_ChangeDisplaySettingsA(void *dm, U fl) { (void)dm; TR("ChangeDisplaySettingsA(flags=%u)\n", fl); return 0; } /* 0 = DISP_CHANGE_SUCCESSFUL */
+          static U WINAPI w_ShowCursor(I show) { static int vis = 1; if (show >= 0) { SDL_ShowCursor(show ? 1 : 0); vis = show ? 1 : 0; } return vis; }
+          static U WINAPI w_wsprintfA(char *buf, const char *fmt, ...) {
+              va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, 1024, fmt, ap); va_end(ap); return n < 0 ? 0 : (U)n;
+          }
+          static U WINAPI w_MessageBoxA(U hwnd, const char *text, const char *cap, U type) {
+              (void)hwnd;(void)type; fprintf(stderr, "[ll] MessageBoxA[%s]: %s\n", cap ? cap : "", text ? text : ""); return 1; /* IDOK */
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* INPUT: gamepad -> mouse + keyboard lewat pesan Win32                */
+          /*   stik kiri / D-pad : gerakkan kursor                               */
+          /*   A: klik kiri   B: klik kanan                                      */
+          /*   X: ketik "PLAYER"   Y: backspace                                  */
+          /*   START: Enter   SELECT: Esc   SELECT+START: keluar                 */
+          /* ------------------------------------------------------------------ */
+          typedef struct { U hwnd, msg, wp, lp, time; I x, y; } Msg; /* MSG Win32, 28 byte */
+          typedef U (WINAPI *WndProc)(U, U, U, U);
+          static WndProc g_wndproc;
+          static Msg g_q[128];
+          static unsigned g_qh, g_qt;
+          static float g_cx = -1, g_cy = -1;   /* kursor dalam koordinat game */
+          static uint8_t g_key[256], g_key_hit[256];
+          static SDL_GameController *g_pad;
+
+          static U ms_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (U)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000); }
+          static void post(U msg, U wp, U lp) {
+              if (g_qt - g_qh >= 128) return; /* antrean penuh: buang */
+              Msg m = { g_fake_hwnd, msg, wp, lp, ms_now(), (I)g_cx, (I)g_cy };
+              g_q[g_qt++ % 128] = m;
+          }
+          static U mouse_lp(void) { return ((U)(I)g_cx & 0xFFFFu) | ((U)(I)g_cy << 16); }
+          static U mouse_wp(void) { return (g_key[1] ? 1u : 0u) | (g_key[2] ? 2u : 0u); }
+          static void set_key(int vk, int down) { if (down && !g_key[vk]) g_key_hit[vk] = 1; g_key[vk] = (uint8_t)down; }
+          static void key_event(int vk, int ch, int down) {
+              set_key(vk, down);
+              post(down ? 0x100 : 0x101, (U)vk, down ? 1u : 0xC0000001u);
+              if (down && ch) post(0x102, (U)ch, 1u); /* WM_CHAR */
+          }
+
+          static void input_pump(void) {
+              if (!g_win) return;
+              SDL_Event e;
+              while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) _exit(0);
+              if (!g_pad) {
+                  for (int i = 0; i < SDL_NumJoysticks() && !g_pad; i++)
+                      if (SDL_IsGameController(i)) g_pad = SDL_GameControllerOpen(i);
+                  if (g_pad) fprintf(stderr, "[ll] gamepad: %s\n", SDL_GameControllerName(g_pad));
+              }
+              static U last; U now = ms_now(); U dt = now - last;
+              if (g_cx < 0) { g_cx = g_win_w / 2; g_cy = g_win_h / 2; last = now; post(0x6, 1, 0); post(0x7, 0, 0); return; } /* WM_ACTIVATE, WM_SETFOCUS */
+              if (!g_pad || dt < 8) return;
+              last = now; if (dt > 50) dt = 50;
+          #define BTN(b) SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_##b)
+              if (BTN(BACK) && BTN(START)) { fprintf(stderr, "[ll] SELECT+START: keluar\n"); fflush(NULL); _exit(0); }
+              float ax = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
+              float ay = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+              if (ax > -0.18f && ax < 0.18f) ax = 0;
+              if (ay > -0.18f && ay < 0.18f) ay = 0;
+              ax *= ax < 0 ? -ax : ax; ay *= ay < 0 ? -ay : ay; /* halus di dekat tengah */
+              if (BTN(DPAD_LEFT)) ax = -0.6f;
+              if (BTN(DPAD_RIGHT)) ax = 0.6f;
+              if (BTN(DPAD_UP)) ay = -0.6f;
+              if (BTN(DPAD_DOWN)) ay = 0.6f;
+              if (ax != 0 || ay != 0) {
+                  float speed = g_win_w * 1.1f / 1000.0f * dt; /* selebar layar ~0,9 detik */
+                  g_cx += ax * speed; g_cy += ay * speed;
+                  if (g_cx < 0) g_cx = 0;
+                  if (g_cy < 0) g_cy = 0;
+                  if (g_cx > g_win_w - 1) g_cx = g_win_w - 1;
+                  if (g_cy > g_win_h - 1) g_cy = g_win_h - 1;
+                  post(0x200, mouse_wp(), mouse_lp()); /* WM_MOUSEMOVE */
+              }
+              static int prev[6];
+              int cur[6] = { BTN(A), BTN(B), BTN(X), BTN(Y), BTN(START), BTN(BACK) };
+              for (int i = 0; i < 6; i++) {
+                  if (cur[i] == prev[i]) continue;
+                  prev[i] = cur[i]; int d = cur[i];
+                  if (i < 2) {
+                      set_key(i + 1, d);
+                      post((i ? 0x204 : 0x201) + (d ? 0 : 1), mouse_wp(), mouse_lp());
+                  } else if (i == 2) {
+                      if (d) for (const char *p = "PLAYER"; *p; p++) { key_event(*p, *p, 1); key_event(*p, 0, 0); }
+                  } else if (i == 3) key_event(8, 8, d);
+                  else if (i == 4) key_event(13, 13, d);
+                  else key_event(27, 27, d);
+              }
+          #undef BTN
+          }
+          static void draw_cursor(void) {
+              if (g_cx < 0 || getenv("LUXOR_NOCURSOR")) return;
+              int x = (int)g_cx * g_scr_w / g_win_w, y = g_scr_h - 1 - (int)g_cy * g_scr_h / g_win_h;
+              glPushAttrib(GL_SCISSOR_BIT | GL_COLOR_BUFFER_BIT);
+              glEnable(GL_SCISSOR_TEST);
+              glScissor(x - 5, y - 5, 10, 10); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+              glScissor(x - 3, y - 3, 6, 6);   glClearColor(1, 1, 1, 1); glClear(GL_COLOR_BUFFER_BIT);
+              glPopAttrib();
+          }
+          static U WINAPI w_RegisterClassExA(const U *wc) {
+              if (wc) g_wndproc = (WndProc)(uintptr_t)wc[2]; /* WNDCLASSEXA.lpfnWndProc */
+              TR("RegisterClassExA wndproc=%p\n", (void *)(uintptr_t)(wc ? wc[2] : 0));
+              return 1;
+          }
+          static U WINAPI w_SetCursorPos(I x, I y) { g_cx = x; g_cy = y; return 1; }
+          static U WINAPI w_GetCursorPos(I *pt) { input_pump(); if (pt) { pt[0] = g_cx < 0 ? 0 : (I)g_cx; pt[1] = g_cy < 0 ? 0 : (I)g_cy; } return 1; }
+          static I WINAPI w_GetAsyncKeyState(I vk) {
+              input_pump(); if (vk < 0 || vk > 255) return 0;
+              I r = (g_key[vk] ? (I)0xFFFF8000 : 0) | g_key_hit[vk]; g_key_hit[vk] = 0; return r;
+          }
+          static U WINAPI w_TranslateMessage(const void *m) { (void)m; return 0; } /* WM_CHAR sudah dikirim sendiri */
+          static U WINAPI w_DispatchMessageA(const Msg *m) { return (m && g_wndproc) ? g_wndproc(m->hwnd, m->msg, m->wp, m->lp) : 0; }
+          static U WINAPI w_PeekMessageA(Msg *msg, U hwnd, U lo, U hi, U rm) {
+              (void)hwnd; input_pump();
+              if (g_qh == g_qt || !msg) return 0;
+              Msg *m = &g_q[g_qh % 128];
+              if ((lo || hi) && (m->msg < lo || m->msg > hi)) return 0;
+              *msg = *m; if (rm & 1) g_qh++;
+              return 1;
+          }
+
+          /* ---- GDI32 ---- */
+          static I  WINAPI w_ChoosePixelFormat(U hdc, const void *pfd) { (void)hdc;(void)pfd; return 1; }
+          static U  WINAPI w_SetPixelFormat(U hdc, I fmt, const void *pfd) { (void)hdc;(void)fmt;(void)pfd; return 1; }
+          static U  WINAPI w_SwapBuffers(U hdc) { GLT("SwapBuffers"); (void)hdc; if (g_win) { input_pump(); draw_cursor(); glFlush(); if (g_glx) glXSwapBuffers(NULL, 0); else SDL_GL_SwapWindow(g_win); } return 1; }
+
+          /* ------------------------------------------------------------------ */
+          /* OPENGL32: passthrough murni ke libGL native (OpenGL 1.1 fixed-func) */
+          /*                                                                      */
+          /* Semua 44 fungsi di bawah adalah OpenGL 1.1 fixed-function klasik     */
+          /* (glBegin/End, matrix stack, texture, blending) - signature-nya       */
+          /* identik antara opengl32.dll (Windows) dan libGL.so (Linux). Tidak    */
+          /* perlu translasi logic apa pun, cukup teruskan argumen langsung ke    */
+          /* fungsi GL asli yang sudah di-load SDL2 (lewat libGL/gl4es di         */
+          /* belakangnya, device sudah punya driver Mali + gl4es terpasang).      */
+          /*                                                                      */
+          /* wglCreateContext/wglMakeCurrent/wglDeleteContext TIDAK benar2 dibuat */
+          /* context baru (context GL sudah dibuat sekali oleh ensure_sdl_window  */
+          /* lewat SDL_GL_CreateContext saat CreateWindowExA pertama dipanggil);  */
+          /* di sini cukup kembalikan handle placeholder yang konsisten agar      */
+          /* game tetap berjalan normal tanpa membuat context ganda.              */
+          /* ------------------------------------------------------------------ */
+          #ifdef CAN_EXEC
+          #define GL_GLEXT_PROTOTYPES
+          #include <GL/gl.h>
+
+          static U g_fake_glrc = 0x00040000u; /* HGLRC palsu, konsisten sepanjang proses */
+
+          static U  WINAPI w_wglCreateContext(U hdc) { GLT("wglCreateContext"); (void)hdc; ensure_sdl_window(); return g_fake_glrc; }
+          static U  WINAPI w_wglMakeCurrent(U hdc, U hglrc) { GLT("wglMakeCurrent");
+              (void)hdc; if (hglrc == 0) return 1; /* release context: no-op, context SDL2 tetap current */
+              ensure_sdl_window(); if (g_win && g_glctx && !g_glx) SDL_GL_MakeCurrent(g_win, g_glctx); return 1;
+          }
+          static U  WINAPI w_wglDeleteContext(U hglrc) { GLT("wglDeleteContext"); (void)hglrc; return 1; } /* context asli dihapus saat proses exit */
+
+          static void WINAPI w_glViewport(I x, I y, I w, I h) { GLT("glViewport");
+              glViewport(x * g_scr_w / g_win_w, y * g_scr_h / g_win_h, w * g_scr_w / g_win_w, h * g_scr_h / g_win_h);
+          }
+          static void WINAPI w_glScissor(I x, I y, I w, I h) { GLT("glScissor");
+              glScissor(x * g_scr_w / g_win_w, y * g_scr_h / g_win_h, w * g_scr_w / g_win_w, h * g_scr_h / g_win_h);
+          }
+          static void WINAPI w_glRotatef(float a, float x, float y, float z) { GLT("glRotatef"); glRotatef(a, x, y, z); }
+          static void WINAPI w_glTexCoord2f(float s, float t) { GLT("glTexCoord2f"); glTexCoord2f(s, t); }
+          static void WINAPI w_glDeleteTextures(I n, const U *t) { GLT("glDeleteTextures"); glDeleteTextures(n, t); }
+          static void WINAPI w_glTexParameteri(U target, U pname, I param) { GLT("glTexParameteri"); glTexParameteri(target, pname, param); }
+          static U    WINAPI w_glGetError(void) { GLT("glGetError"); return (U)glGetError(); }
+          static void WINAPI w_glTexImage2D(U target, I level, I internalfmt, I w, I h, I border, U format, U type, const void *px) { GLT("glTexImage2D");
+              glTexImage2D(target, level, internalfmt, w, h, border, format, type, px);
+          }
+          static void WINAPI w_glGenTextures(I n, U *t) { GLT("glGenTextures"); glGenTextures(n, t); }
+          static void WINAPI w_glPixelStorei(U pname, I param) { GLT("glPixelStorei"); glPixelStorei(pname, param); }
+          static void WINAPI w_glHint(U target, U mode) { GLT("glHint"); glHint(target, mode); }
+          static void WINAPI w_glEnable(U cap) { GLT("glEnable"); glEnable(cap); }
+          static void WINAPI w_glDisable(U cap) { GLT("glDisable"); glDisable(cap); }
+          static void WINAPI w_glCullFace(U mode) { GLT("glCullFace"); glCullFace(mode); }
+          static void WINAPI w_glFrontFace(U mode) { GLT("glFrontFace"); glFrontFace(mode); }
+          static void WINAPI w_glPointSize(float sz) { GLT("glPointSize"); glPointSize(sz); }
+          static void WINAPI w_glLineWidth(float w) { GLT("glLineWidth"); glLineWidth(w); }
+          static void WINAPI w_glBlendFunc(U sfactor, U dfactor) { GLT("glBlendFunc"); glBlendFunc(sfactor, dfactor); }
+          static void WINAPI w_glDepthFunc(U func) { GLT("glDepthFunc"); glDepthFunc(func); }
+          static void WINAPI w_glClearDepth(double d) { GLT("glClearDepth"); glClearDepth(d); }
+          static void WINAPI w_glClearColor(float r, float g, float b, float a) { GLT("glClearColor"); glClearColor(r, g, b, a); }
+          static void WINAPI w_glShadeModel(U mode) { GLT("glShadeModel"); glShadeModel(mode); }
+          static void WINAPI w_glClear(U mask) { GLT("glClear"); glClear(mask); }
+          static void WINAPI w_glOrtho(double l, double r, double b, double t, double n, double f) { GLT("glOrtho"); glOrtho(l, r, b, t, n, f); }
+          static void WINAPI w_glLoadIdentity(void) { GLT("glLoadIdentity"); glLoadIdentity(); }
+          static void WINAPI w_glMatrixMode(U mode) { GLT("glMatrixMode"); glMatrixMode(mode); }
+          static void WINAPI w_glTranslatef(float x, float y, float z) { GLT("glTranslatef"); glTranslatef(x, y, z); }
+          static void WINAPI w_glScalef(float x, float y, float z) { GLT("glScalef"); glScalef(x, y, z); }
+          static void WINAPI w_glPushMatrix(void) { GLT("glPushMatrix"); glPushMatrix(); }
+          static void WINAPI w_glColor4ub(uint8_t r, uint8_t g, uint8_t b, uint8_t a) { GLT("glColor4ub"); glColor4ub(r, g, b, a); }
+          static int g_attr_depth, g_attr_log;
+          static int attr_skip(void) { static int v = -1; if (v < 0) v = getenv("LUXOR_NOATTRIB") ? 1 : 0; return v; }
+          static void WINAPI w_glPopAttrib(void) {
+              GLT("glPopAttrib");
+              if (g_attr_log++ < 16) { fprintf(stderr, "[ll] glPopAttrib depth %d->%d%s\n", g_attr_depth, g_attr_depth - 1, attr_skip() ? " (DILEWATI)" : ""); fflush(NULL); }
+              g_attr_depth--;
+              if (!attr_skip()) glPopAttrib();
+          }
+          static void WINAPI w_glPushAttrib(U mask) {
+              GLT("glPushAttrib"); g_attr_depth++;
+              if (g_attr_log++ < 16) { fprintf(stderr, "[ll] glPushAttrib(0x%x) depth->%d%s\n", mask, g_attr_depth, attr_skip() ? " (DILEWATI)" : ""); fflush(NULL); }
+              if (!attr_skip()) glPushAttrib(mask);
+          }
+          static void WINAPI w_glBindTexture(U target, U tex) { GLT("glBindTexture"); glBindTexture(target, tex); }
+          static void WINAPI w_glEnd(void) { GLT("glEnd"); glEnd(); }
+          static void WINAPI w_glVertex2f(float x, float y) { GLT("glVertex2f"); glVertex2f(x, y); }
+          static void WINAPI w_glBegin(U mode) { GLT("glBegin"); glBegin(mode); }
+          static void WINAPI w_glDrawArrays(U mode, I first, I count) { GLT("glDrawArrays"); glDrawArrays(mode, first, count); }
+          static void WINAPI w_glDisableClientState(U cap) { GLT("glDisableClientState"); glDisableClientState(cap); }
+          static void WINAPI w_glEnableClientState(U cap) { GLT("glEnableClientState"); glEnableClientState(cap); }
+          static void WINAPI w_glVertexPointer(I size, U type, I stride, const void *p) { GLT("glVertexPointer"); glVertexPointer(size, type, stride, p); }
+          static void WINAPI w_glPopMatrix(void) { GLT("glPopMatrix"); glPopMatrix(); }
+          #endif /* CAN_EXEC */
+
+          #endif /* CAN_EXEC */
+
+          /* ------------------------------------------------------------------ */
+          /* fmod.dll: API legacy FSOUND, reimplementasi via SDL2_mixer           */
+          /*                                                                      */
+          /* Luxor3 pakai FMOD versi lama (FSOUND_*, bukan FMOD Studio modern).   */
+          /* API ini jauh lebih sederhana: load sample/stream, play, set volume/  */
+          /* pan/freq per channel. SDL2_mixer sudah menyediakan semua primitif    */
+          /* yang dibutuhkan (Mix_LoadWAV, Mix_PlayChannel, Mix_Volume, dst) dan  */
+          /* device sudah punya libSDL2_mixer terpasang (32-bit & 64-bit).        */
+          /*                                                                      */
+          /* Pemetaan konsep:                                                     */
+          /*  - FSOUND "sample" (efek pendek, WAV/OGG kecil)  -> Mix_Chunk         */
+          /*  - FSOUND "stream" (musik panjang, streaming)    -> Mix_Music         */
+          /*  - FSOUND channel index (0..31 / -1 utk auto)    -> channel Mix_Play* */
+          /*  - Volume FSOUND 0..255                          -> volume SDL 0..128 */
+          /* ------------------------------------------------------------------ */
+          #ifdef CAN_EXEC
+          #include <SDL2/SDL_mixer.h>
+
+          #define FS_MAX_SAMPLES 256
+          static Mix_Chunk *g_samples[FS_MAX_SAMPLES];
+          static int g_sample_next;
+          static Mix_Music *g_stream;           /* FSOUND lama cuma dukung 1 stream musik aktif */
+          static int g_audio_ready;
+
+          static void ensure_audio(void) {
+              if (g_audio_ready) return;
+              if (Mix_OpenAudio(44100, MIX_DEFAULT_FORMAT, 2, 1024) != 0) {
+                  fprintf(stderr, "[ll] Mix_OpenAudio gagal: %s\n", Mix_GetError());
+                  return; /* game jalan tanpa suara, tidak fatal */
+              }
+              Mix_AllocateChannels(32);
+              g_audio_ready = 1;
+              TR("SDL2_mixer siap (44100Hz stereo)\n");
+          }
+          static int fs_vol_to_sdl(int v) { if (v < 0) v = 0; if (v > 255) v = 255; return v * 128 / 255; }
+
+          /* ---- Init / shutdown ---- */
+          static U WINAPI w_FSOUND_Init(U mixrate, U maxch, U flags) { (void)mixrate;(void)maxch;(void)flags; ensure_audio(); return g_audio_ready; }
+          static void WINAPI w_FSOUND_Close(void) {
+              if (g_stream) { Mix_FreeMusic(g_stream); g_stream = NULL; }
+              for (int i = 0; i < g_sample_next; i++) if (g_samples[i]) { Mix_FreeChunk(g_samples[i]); g_samples[i] = NULL; }
+              if (g_audio_ready) { Mix_CloseAudio(); g_audio_ready = 0; }
+          }
+          static I WINAPI w_FSOUND_GetError(void) { return 0; } /* FMOD_ERR_NONE */
+          static U WINAPI w_FSOUND_SetMinHardwareChannels(I n) { (void)n; return 1; }
+          static U WINAPI w_FSOUND_SetMaxHardwareChannels(I n) { (void)n; return 1; }
+          static void *WINAPI w_FSOUND_DSP_GetMusicUnit(void) { return NULL; } /* dipakai utk visualisasi DSP, tidak kritikal */
+          static U WINAPI w_FSOUND_DSP_SetPriority(void *dsp, I p) { (void)dsp;(void)p; return 1; }
+
+          /* ---- Sample (efek suara pendek) ---- */
+          static U WINAPI w_FSOUND_Sample_Load(I index, const char *name, U mode, I off, I len) {
+              (void)mode;(void)off;(void)len; ensure_audio();
+              if (index < 0) { if (g_sample_next >= FS_MAX_SAMPLES) return 0; index = g_sample_next++; }
+              if (index >= FS_MAX_SAMPLES) return 0;
+              char p[PATH_MAX]; wpath(name, p);
+              Mix_Chunk *c = Mix_LoadWAV(p); /* SDL2_mixer auto-detect WAV/OGG/dll via libs terpasang */
+              if (!c) { TR("FSOUND_Sample_Load(%s) gagal: %s\n", p, Mix_GetError()); return 0; }
+              if (g_samples[index]) Mix_FreeChunk(g_samples[index]);
+              g_samples[index] = c;
+              return (U)(index + 1); /* handle FSOUND tidak boleh 0 */
+          }
+          static void WINAPI w_FSOUND_Sample_Free(U handle) {
+              int i = (I)handle - 1; if (i < 0 || i >= FS_MAX_SAMPLES || !g_samples[i]) return;
+              Mix_FreeChunk(g_samples[i]); g_samples[i] = NULL;
+          }
+          static U WINAPI w_FSOUND_Sample_GetMode(U handle) { (void)handle; return 0; }
+          static U WINAPI w_FSOUND_Sample_GetLength(U handle) {
+              int i = (I)handle - 1; if (i < 0 || i >= FS_MAX_SAMPLES || !g_samples[i]) return 0;
+              return (U)g_samples[i]->alen;
+          }
+          static U WINAPI w_FSOUND_Sample_GetDefaults(U handle, I *freq, I *vol, I *pan, I *prio) {
+              (void)handle; if (freq) *freq = 44100; if (vol) *vol = 255; if (pan) *pan = 128; if (prio) *prio = 128; return 1;
+          }
+          static I WINAPI w_FSOUND_PlaySound(I channel, U handle) {
+              int i = (I)handle - 1; if (i < 0 || i >= FS_MAX_SAMPLES || !g_samples[i]) return -1;
+              return Mix_PlayChannel(channel, g_samples[i], 0);
+          }
+          static I WINAPI w_FSOUND_PlaySoundEx(I channel, U handle, void *dsp, I paused) {
+              (void)dsp; int i = (I)handle - 1; if (i < 0 || i >= FS_MAX_SAMPLES || !g_samples[i]) return -1;
+              int ch = Mix_PlayChannel(channel, g_samples[i], 0);
+              if (ch >= 0 && paused) Mix_Pause(ch);
+              return ch;
+          }
+          static U WINAPI w_FSOUND_StopSound(I channel) { if (channel < 0) Mix_HaltChannel(-1); else Mix_HaltChannel(channel); return 1; }
+          static U WINAPI w_FSOUND_SetPaused(I channel, U paused) {
+              if (channel < 0) { if (paused) Mix_Pause(-1); else Mix_Resume(-1); }
+              else { if (paused) Mix_Pause(channel); else Mix_Resume(channel); }
+              return 1;
+          }
+          static U WINAPI w_FSOUND_IsPlaying(I channel) { return channel < 0 ? 0 : (U)Mix_Playing(channel); }
+          static U WINAPI w_FSOUND_SetVolume(I channel, I vol) {
+              if (channel < 0) Mix_Volume(-1, fs_vol_to_sdl(vol)); else Mix_Volume(channel, fs_vol_to_sdl(vol));
+              return 1;
+          }
+          static I WINAPI w_FSOUND_GetVolume(I channel) { return channel < 0 ? 255 : Mix_Volume(channel, -1) * 255 / 128; }
+          static U WINAPI w_FSOUND_SetPan(I channel, I pan) {
+              if (channel < 0) return 1;
+              int left = pan <= 128 ? 255 : (255 - pan) * 2; int right = pan >= 128 ? 255 : pan * 2;
+              if (left > 255) left = 255; if (right > 255) right = 255;
+              Mix_SetPanning(channel, (uint8_t)left, (uint8_t)right);
+              return 1;
+          }
+          static U WINAPI w_FSOUND_SetFrequency(I channel, I freq) { (void)channel;(void)freq; return 1; } /* SDL2_mixer tidak expose per-channel resample rate murah; aman diabaikan */
+          static U WINAPI w_FSOUND_SetLoopMode(I channel, U mode) { (void)channel;(void)mode; return 1; } /* loop utk sample pendek jarang dipakai Luxor3 (lebih sering utk musik via stream) */
+          static U WINAPI w_FSOUND_SetCurrentPosition(I channel, U pos) { (void)channel;(void)pos; return 1; }
+
+          /* ---- Stream (musik panjang) ---- */
+          static U WINAPI w_FSOUND_Stream_Open(const char *name, U mode, I off, I len) {
+              (void)mode;(void)off;(void)len; ensure_audio();
+              char p[PATH_MAX]; wpath(name, p);
+              Mix_Music *m = Mix_LoadMUS(p);
+              if (!m) { TR("FSOUND_Stream_Open(%s) gagal: %s\n", p, Mix_GetError()); return 0; }
+              if (g_stream) Mix_FreeMusic(g_stream);
+              g_stream = m;
+              return 1; /* handle tunggal: FSOUND lama di game ini cuma pakai 1 stream musik aktif */
+          }
+          static U WINAPI w_FSOUND_Stream_Close(U handle) {
+              (void)handle; if (g_stream) { Mix_FreeMusic(g_stream); g_stream = NULL; } return 1;
+          }
+          static I WINAPI w_FSOUND_Stream_Play(I channel, U handle) {
+              (void)channel; if (!g_stream) return -1;
+              if (Mix_PlayMusic(g_stream, 0) != 0) { TR("Mix_PlayMusic gagal: %s\n", Mix_GetError()); return -1; }
+              return 0; /* channel musik SDL2_mixer tunggal */
+          }
+          static U WINAPI w_FSOUND_Stream_SetPosition(U handle, U pos) {
+              (void)handle; if (!g_stream) return 0; Mix_SetMusicPosition((double)pos / 1000.0); return 1;
+          }
+          #endif /* CAN_EXEC */
+
+          #ifdef CAN_EXEC
+          /* ===== Luxor 1: shim tambahan ===== */
+          #define ST0(nm, v) static U WINAPI w_##nm(void) { return (U)(v); }
+          #define ST1(nm, v) static U WINAPI w_##nm(U a0) { (void)a0; return (U)(v); }
+          #define ST2(nm, v) static U WINAPI w_##nm(U a0, U a1) { (void)a0; (void)a1; return (U)(v); }
+          #define ST3(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2) { (void)a0; (void)a1; (void)a2; return (U)(v); }
+          #define ST4(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3) { (void)a0; (void)a1; (void)a2; (void)a3; return (U)(v); }
+          #define ST5(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; return (U)(v); }
+          #define ST6(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return (U)(v); }
+          #define ST7(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return (U)(v); }
+          #define ST8(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6, U a7) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return (U)(v); }
+          #define ST9(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; return (U)(v); }
+          #define ST10(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return (U)(v); }
+          #define ST11(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, U a10) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; return (U)(v); }
+          #define ST12(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, U a10, U a11) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; return (U)(v); }
+          ST4(AdjustWindowRect, 1)
+          ST1(BringWindowToTop, 1)
+          ST4(CallNextHookEx, 0)
+          ST1(ClipCursor, 1)
+          ST2(ClientToScreen, 1)
+          ST0(CloseClipboard, 0)
+          ST5(CreateDialogParamA, 0)
+          ST1(DestroyWindow, 1)
+          ST5(DialogBoxParamA, 0)
+          ST0(EmptyClipboard, 0)
+          ST2(EnableWindow, 0)
+          ST2(EndDialog, 1)
+          ST2(EnumWindows, 1)
+          ST3(GetClassNameA, 0)
+          ST2(GetDlgItem, 0)
+          ST4(GetDlgItemTextA, 0)
+          ST0(GetForegroundWindow, g_fake_hwnd)
+          ST1(GetKeyboardType, 4)
+          ST3(GetWindowTextA, 0)
+          ST2(GetWindowThreadProcessId, 1)
+          ST2(IsChild, 0)
+          ST2(IsDialogMessageA, 0)
+          ST1(IsIconic, 0)
+          ST1(IsWindow, 1)
+          ST1(IsWindowEnabled, 1)
+          ST1(IsWindowVisible, 1)
+          ST2(KillTimer, 1)
+          ST1(MessageBeep, 1)
+          ST1(OpenClipboard, 0)
+          ST4(PostThreadMessageA, 1)
+          ST1(RegisterWindowMessageA, 49153)
+          ST0(ReleaseCapture, 1)
+          ST2(ReleaseDC, 1)
+          ST5(SendDlgItemMessageA, 0)
+          ST1(SetActiveWindow, 0)
+          ST1(SetCapture, 0)
+          ST3(SetClassLongA, 0)
+          ST2(SetClipboardData, 0)
+          ST3(SetDlgItemTextA, 1)
+          ST4(SetTimer, 1)
+          ST2(SetWindowTextA, 1)
+          ST4(SetWindowsHookExA, 1)
+          ST2(ShowWindowAsync, 1)
+          ST4(SystemParametersInfoA, 1)
+          ST1(UnhookWindowsHookEx, 1)
+          ST2(UnregisterClassA, 1)
+          ST5(ChangeDisplaySettingsExA, 0)
+          ST9(BitBlt, 1)
+          ST3(CreateCompatibleBitmap, 1)
+          ST1(CreateCompatibleDC, g_fake_hdc)
+          ST1(DeleteDC, 1)
+          ST1(DeleteObject, 1)
+          ST4(DescribePixelFormat, 1)
+          ST3(GetObjectA, 0)
+          ST1(GetStockObject, 1)
+          ST2(SelectObject, 1)
+          ST7(SetDIBits, 0)
+          ST5(mixerOpen, 1)
+          ST2(mmioClose, 0)
+          ST4(mmioDescend, 1)
+          ST3(mmioOpenA, 0)
+          ST3(mmioRead, 0xFFFFFFFFu)
+          ST1(timeBeginPeriod, 0)
+          ST1(timeEndPeriod, 0)
+          ST3(ExtractIconA, 0)
+          ST6(ShellExecuteA, 33)
+          ST4(GetFileVersionInfoA, 0)
+          ST2(GetFileVersionInfoSizeA, 0)
+          ST4(VerQueryValueA, 0)
+          ST3(RegCreateKeyA, 5)
+          ST9(RegCreateKeyExA, 5)
+          ST9(RegCreateKeyExW, 5)
+          ST2(RegDeleteKeyA, 2)
+          ST8(RegEnumKeyExA, 259)
+          ST5(RegOpenKeyExA, 2)
+          ST12(RegQueryInfoKeyA, 2)
+          ST6(RegSetValueExA, 5)
+          ST6(RegSetValueExW, 5)
+          ST4(DirectDrawCreateEx, 0x80004005u)
+          ST3(DirectDrawEnumerateExA, 0)
+          ST10(CreateProcessA, 0)
+          ST0(DebugBreak, 0)
+          ST1(DisableThreadLibraryCalls, 1)
+          ST0(GetCurrentThread, 0xFFFFFFFEu)
+          ST0(GetSystemDefaultLCID, 1033)
+          ST0(GetVersion, 0x0A280105u)
+          ST1(ReleaseMutex, 1)
+          ST1(SetCurrentDirectoryA, 1)
+          ST1(SetErrorMode, 0)
+          ST2(SetFileAttributesA, 1)
+          ST3(WriteProfileStringA, 1)
+          ST3(GetEnvironmentVariableA, 0)
+
+          /* ---- INI: GetPrivateProfile* / WritePrivateProfile* (luxor.ini, dll baca konfigurasi lewat ini) ---- */
+          static char *ini_slurp(const char *path, size_t *n) {
+              *n = 0; FILE *f = fopen(path, "rb"); if (!f) return NULL;
+              fseek(f, 0, SEEK_END); long l = ftell(f); fseek(f, 0, SEEK_SET);
+              if (l < 0) { fclose(f); return NULL; }
+              char *b = malloc((size_t)l + 1); size_t r = b ? fread(b, 1, (size_t)l, f) : 0; fclose(f);
+              if (!b) return NULL; b[r] = 0; *n = r; return b;
+          }
+          static char *ini_trim(char *s) {
+              while (*s == ' ' || *s == '\t') s++;
+              char *e = s + strlen(s);
+              while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+              return s;
+          }
+          static int ini_is_sec(const char *l, char *out) {
+              if (*l != '[') return 0; l++;
+              const char *e = strchr(l, ']'); if (!e) return 0;
+              size_t n = (size_t)(e - l); if (n > 127) n = 127; memcpy(out, l, n); out[n] = 0; return 1;
+          }
+          static int ini_get(const char *path, const char *sec, const char *key, char *out, size_t cap) {
+              size_t n; char *buf = ini_slurp(path, &n); if (!buf) return 0;
+              int in = 0, found = 0; char *save = NULL;
+              for (char *line = strtok_r(buf, "\n", &save); line && !found; line = strtok_r(NULL, "\n", &save)) {
+                  char *t = ini_trim(line); char s[128];
+                  if (!*t || *t == ';') continue;
+                  if (ini_is_sec(t, s)) { in = !strcasecmp(s, sec); continue; }
+                  if (!in) continue;
+                  char *e = strchr(t, '='); if (!e) continue;
+                  *e = 0; char *k = ini_trim(t); char *v = ini_trim(e + 1);
+                  if (!strcasecmp(k, key)) {
+                      size_t l = strlen(v); if (l >= 2 && v[0] == '"' && v[l - 1] == '"') { v[l - 1] = 0; v++; }
+                      snprintf(out, cap, "%s", v); found = 1;
+                  }
+              }
+              free(buf); return found;
+          }
+          /* sec==NULL: daftar nama section; selain itu daftar key di section. Hasil: string terpisah NUL, diakhiri NUL ganda. */
+          static U ini_enum(const char *path, const char *sec, char *out, U cap) {
+              U w = 0; if (cap < 2) return 0; out[0] = out[1] = 0;
+              size_t n; char *buf = ini_slurp(path, &n); if (!buf) return 0;
+              int in = 0; char *save = NULL;
+              for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+                  char *t = ini_trim(line); char s[128]; const char *add = NULL;
+                  if (!*t || *t == ';') continue;
+                  if (ini_is_sec(t, s)) { in = sec ? !strcasecmp(s, sec) : 0; if (!sec) add = s; }
+                  else if (in) { char *e = strchr(t, '='); if (e) { *e = 0; add = ini_trim(t); } }
+                  if (add) { size_t l = strlen(add); if (w + l + 2 <= cap) { memcpy(out + w, add, l); out[w + l] = 0; w += (U)l + 1; } }
+              }
+              out[w] = 0; free(buf); return w;
+          }
+          /* mode 0: set key (val==NULL -> hapus key). mode 1: ganti seluruh isi section dengan blk (daftar NUL, NUL ganda). */
+          static int ini_write(const char *path, const char *sec, const char *key, const char *val, const char *blk, int mode) {
+              size_t n; char *buf = ini_slurp(path, &n); size_t blen = 0;
+              if (blk) while (blk[blen] || blk[blen + 1]) blen++;
+              size_t cap = n + strlen(sec) + (key ? strlen(key) : 0) + (val ? strlen(val) : 0) + blen * 2 + 256;
+              char *o = malloc(cap); size_t w = 0; if (!o) { free(buf); return 0; }
+              const char *p = buf ? buf : ""; int in = 0, done = 0, seen = 0;
+          #define APP(s) do { const char *_s = (s); size_t _l = strlen(_s); if (w + _l < cap) { memcpy(o + w, _s, _l); w += _l; } } while (0)
+              while (*p) {
+                  const char *eol = strchr(p, '\n'); size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+                  char line[1024], tmp[1024], s[128]; size_t cl = ll < 1023 ? ll : 1023;
+                  memcpy(line, p, cl); line[cl] = 0; memcpy(tmp, line, cl + 1);
+                  const char *next = eol ? eol + 1 : p + ll; char *t = ini_trim(tmp);
+                  if (ini_is_sec(t, s)) {
+                      if (in && mode == 0 && !done && val) { APP(key); APP("="); APP(val); APP("\r\n"); done = 1; }
+                      in = !strcasecmp(s, sec); if (in) seen = 1;
+                      if (in && mode == 1) {
+                          APP("["); APP(sec); APP("]\r\n");
+                          for (const char *b = blk; b && *b; b += strlen(b) + 1) { APP(b); APP("\r\n"); }
+                          done = 1; p = next; continue;
+                      }
+                  } else if (in && mode == 1) { p = next; continue; }
+                  else if (in && mode == 0 && *t && *t != ';') {
+                      char *e = strchr(t, '=');
+                      if (e) { *e = 0; if (!strcasecmp(ini_trim(t), key)) { if (val && !done) { APP(key); APP("="); APP(val); APP("\r\n"); done = 1; } p = next; continue; } }
+                  }
+                  APP(line); APP("\n"); p = next;
+              }
+              if (!done) {
+                  if (mode == 0 && val) { if (!seen) { APP("["); APP(sec); APP("]\r\n"); } APP(key); APP("="); APP(val); APP("\r\n"); }
+                  else if (mode == 1) { APP("["); APP(sec); APP("]\r\n"); for (const char *b = blk; b && *b; b += strlen(b) + 1) { APP(b); APP("\r\n"); } }
+              }
+          #undef APP
+              FILE *f = fopen(path, "wb"); int ok = 0; if (f) { ok = fwrite(o, 1, w, f) == w; fclose(f); }
+              free(o); free(buf); return ok;
+          }
+          static U WINAPI w_GetPrivateProfileIntA(const char *sec, const char *key, I def, const char *file) {
+              char p[PATH_MAX], v[256]; wpath(file ? file : "C:\\win.ini", p);
+              if (!sec || !key || !ini_get(p, sec, key, v, sizeof v)) return (U)def;
+              return (U)atoi(v);
+          }
+          static U WINAPI w_GetPrivateProfileStringA(const char *sec, const char *key, const char *def, char *buf, U size, const char *file) {
+              char p[PATH_MAX], v[1024]; wpath(file ? file : "C:\\win.ini", p);
+              if (!buf || !size) return 0;
+              if (!sec) return ini_enum(p, NULL, buf, size);
+              if (!key) return ini_enum(p, sec, buf, size);
+              if (!ini_get(p, sec, key, v, sizeof v)) snprintf(v, sizeof v, "%s", def ? def : "");
+              snprintf(buf, size, "%s", v); return (U)strlen(buf);
+          }
+          static U WINAPI w_GetPrivateProfileSectionNamesA(char *buf, U size, const char *file) {
+              char p[PATH_MAX]; wpath(file ? file : "C:\\win.ini", p); if (!buf || !size) return 0; return ini_enum(p, NULL, buf, size);
+          }
+          static U WINAPI w_WritePrivateProfileStringA(const char *sec, const char *key, const char *val, const char *file) {
+              char p[PATH_MAX]; wpath(file ? file : "C:\\win.ini", p); if (!sec || !key) return 0;
+              return (U)ini_write(p, sec, key, val, NULL, 0);
+          }
+          static U WINAPI w_WritePrivateProfileSectionA(const char *sec, const char *str, const char *file) {
+              char p[PATH_MAX]; wpath(file ? file : "C:\\win.ini", p); if (!sec) return 0;
+              return (U)ini_write(p, sec, NULL, NULL, str ? str : "\0", 1);
+          }
+          static U WINAPI w_GetProfileIntA(const char *sec, const char *key, I def) { (void)sec; (void)key; return (U)def; }
+
+          /* ---- KERNEL32 tambahan ---- */
+          static U WINAPI w_DeleteFileA(const char *n) { char p[PATH_MAX]; wpath(n, p); if (unlink(p)) { t_err = 2; return 0; } return 1; }
+          static U WINAPI w_GetFileSize(U h, U *hi) {
+              Hd *p = h_get(h); struct stat st;
+              if (!p || p->kind != H_FD || fstat(p->fd, &st)) { t_err = 6; return 0xFFFFFFFFu; }
+              if (hi) *hi = (U)((uint64_t)st.st_size >> 32); return (U)st.st_size;
+          }
+          static void WINAPI w_ExitThread(U code) { (void)code; pthread_exit(NULL); }
+          static U WINAPI w_GetDiskFreeSpaceA(const char *root, U *spc, U *bps, U *fr, U *tot) {
+              (void)root; if (spc) *spc = 8; if (bps) *bps = 512; if (fr) *fr = 1000000; if (tot) *tot = 2000000; return 1;
+          }
+          static void WINAPI w_GetSystemInfo(U *si) {
+              memset(si, 0, 36); si[1] = 4096; si[2] = 0x10000; si[3] = 0x7FFEFFFFu; si[4] = 1; si[5] = 1; si[6] = 586; si[7] = 65536;
+          }
+          static void WINAPI w_GlobalMemoryStatus(U *ms) {
+              ms[0] = 32; ms[1] = 10; ms[2] = 512u << 20; ms[3] = 256u << 20; ms[4] = 1024u << 20; ms[5] = 512u << 20; ms[6] = 0x7FFE0000u; ms[7] = 0x70000000u;
+          }
+          static U WINAPI w_GetTempPathA(U n, char *buf) {
+              char p[PATH_MAX]; snprintf(p, sizeof p, "%s/tmp", g_root); mkdir(p, 0755);
+              const char *s = "C:\\tmp\\"; U l = (U)strlen(s); if (n <= l) return l + 1; memcpy(buf, s, l + 1); return l;
+          }
+          static U WINAPI w_GetTempFileNameA(const char *path, const char *pfx, U uniq, char *buf) {
+              static U cnt; size_t l = strlen(path); const char *sep = (l && (path[l - 1] == '\\' || path[l - 1] == '/')) ? "" : "\\";
+              U u = uniq ? uniq : (++cnt & 0xFFFFu);
+              snprintf(buf, 260, "%s%s%.3s%04X.tmp", path, sep, pfx ? pfx : "", u);
+              if (!uniq) { char p[PATH_MAX]; wpath(buf, p); FILE *f = fopen(p, "wb"); if (f) fclose(f); }
+              return u;
+          }
+          static U WINAPI w_GetSystemDirectoryA(char *b, U n) { const char *s = "C:\\WINDOWS\\system32"; U l = (U)strlen(s); if (n <= l) return l + 1; memcpy(b, s, l + 1); return l; }
+          static U WINAPI w_GetWindowsDirectoryA(char *b, U n) { const char *s = "C:\\WINDOWS"; U l = (U)strlen(s); if (n <= l) return l + 1; memcpy(b, s, l + 1); return l; }
+          static U WINAPI w_GetShortPathNameA(const char *s, char *d, U n) { U l = (U)strlen(s); if (n <= l) return l + 1; memcpy(d, s, l + 1); return l; }
+          static void *WINAPI w_GlobalAlloc(U fl, U sz) { return (fl & 0x40) ? calloc(1, sz ? sz : 1) : malloc(sz ? sz : 1); }
+          static void *WINAPI w_GlobalLock(void *h) { return h; }
+          static U WINAPI w_GlobalUnlock(void *h) { (void)h; return 0; }
+          static void *WINAPI w_LocalAlloc(U fl, U sz) { return w_GlobalAlloc(fl, sz); }
+          static void *WINAPI w_LocalLock(void *h) { return h; }
+          static U WINAPI w_IsBadCodePtr(const void *p) { return (uintptr_t)p < 0x10000; }
+          static U WINAPI w_IsBadReadPtr(const void *p, U n) { (void)n; return (uintptr_t)p < 0x10000; }
+          static U WINAPI w_IsBadWritePtr(void *p, U n) { (void)n; return (uintptr_t)p < 0x10000; }
+          static U WINAPI w_IsBadStringPtrA(const char *p, U n) { (void)n; return (uintptr_t)p < 0x10000; }
+          static U WINAPI w_IsBadStringPtrW(const uint16_t *p, U n) { (void)n; return (uintptr_t)p < 0x10000; }
+          static U WINAPI w_VirtualProtect(void *a, U sz, U np, U *old) { (void)a; (void)sz; (void)np; if (old) *old = 0x40; return 1; }
+          static U WINAPI w_VirtualQuery(const void *a, U *mbi, U len) {
+              (void)len; U b = (U)(uintptr_t)a & ~0xFFFu;
+              mbi[0] = b; mbi[1] = b; mbi[2] = 0x40; mbi[3] = 0x1000; mbi[4] = 0x1000; mbi[5] = 0x40; mbi[6] = 0x20000; return 28;
+          }
+          static U WINAPI w_WaitForSingleObject(U h, U ms) {
+              Hd *p = h_get(h); if (!p || p->kind != H_THREAD) return 0;
+              uint64_t waited = 0;
+              while (!((Thr *)p->ptr)->done) { if (ms != 0xFFFFFFFFu && waited >= ms) return 0x102; usleep(1000); waited++; }
+              return 0;
+          }
+          static I WINAPI w_lstrlenA(const char *s) { return s ? (I)strlen(s) : 0; }
+          static I WINAPI w_lstrlenW(const uint16_t *s) { I n = 0; if (!s) return 0; while (s[n]) n++; return n; }
+          static char *WINAPI w_lstrcpyA(char *d, const char *s) { return strcpy(d, s); }
+          static char *WINAPI w_lstrcpynA(char *d, const char *s, I n) { if (n <= 0) return d; strncpy(d, s, (size_t)n - 1); d[n - 1] = 0; return d; }
+          static char *WINAPI w_lstrcatA(char *d, const char *s) { return strcat(d, s); }
+          static I WINAPI w_lstrcmpA(const char *a, const char *b) { return strcmp(a, b); }
+          static I WINAPI w_lstrcmpiA(const char *a, const char *b) { return strcasecmp(a, b); }
+
+          /* ---- USER32 / GDI32 / WINMM / GL tambahan (yang butuh perilaku nyata) ---- */
+          static U WINAPI w_GetClientRect(U hwnd, U *r) { (void)hwnd; if (r) { r[0] = 0; r[1] = 0; r[2] = (U)g_win_w; r[3] = (U)g_win_h; } return 1; }
+          static U WINAPI w_GetMessageA(Msg *msg, U hwnd, U lo, U hi) {
+              (void)hwnd; (void)lo; (void)hi;
+              for (;;) { input_pump(); if (g_qh != g_qt) { *msg = g_q[g_qh++ % 128]; return msg->msg != 0x12; } usleep(2000); }
+          }
+          static U WINAPI w_PostMessageA(U hwnd, U msg, U wp, U lp) { (void)hwnd; post(msg, wp, lp); return 1; }
+          static void WINAPI w_PostQuitMessage(I code) { post(0x12, (U)code, 0); }
+          static U WINAPI w_CallWindowProcA(U proc, U hwnd, U msg, U wp, U lp) { return proc ? ((WndProc)(uintptr_t)proc)(hwnd, msg, wp, lp) : 0; }
+          static U WINAPI w_GetWindowLongA(U hwnd, I idx) { (void)hwnd; return idx == -4 ? (U)(uintptr_t)g_wndproc : 0; }
+          static U WINAPI w_LoadStringA(U inst, U id, char *buf, I n) { (void)inst; (void)id; if (buf && n > 0) buf[0] = 0; return 0; }
+          static U WINAPI w_GetDeviceCaps(U hdc, I idx) {
+              (void)hdc; switch (idx) { case 12: return 32; case 14: return 1; case 8: return (U)g_scr_w; case 10: return (U)g_scr_h; case 88: case 90: return 96; default: return 0; }
+          }
+          static U WINAPI w_timeGetTime(void) { return w_GetTickCount(); }
+          static void WINAPI w_glFlush(void) { GLT("glFlush"); glFlush(); }
+          static void WINAPI w_glColor4ubv(const uint8_t *v) { GLT("glColor4ubv"); glColor4ub(v[0], v[1], v[2], v[3]); }
+          static void WINAPI w_glGetIntegerv(U pname, I *p) { GLT("glGetIntegerv"); glGetIntegerv(pname, p); }
+          static const uint8_t *WINAPI w_glGetString(U name) { GLT("glGetString"); return glGetString(name); }
+          static void WINAPI w_glReadPixels(I x, I y, I w, I h, U fmt, U type, void *px) { GLT("glReadPixels"); glReadPixels(x, y, w, h, fmt, type, px); }
+          static void WINAPI w_glTexSubImage2D(U t, I lv, I xo, I yo, I w, I h, U fmt, U type, const void *px) { GLT("glTexSubImage2D"); glTexSubImage2D(t, lv, xo, yo, w, h, fmt, type, px); }
+          static void WINAPI w_glVertex2i(I x, I y) { GLT("glVertex2i"); glVertex2i(x, y); }
+          static U WINAPI w_wglShareLists(U a, U b) { (void)a; (void)b; return 1; }
+          static U WINAPI w_wglSwapBuffers(U hdc) { return w_SwapBuffers(hdc); }
+
+          /* fmod: PlayEx dipetakan ke Stream_Play (musik lewat SDL2_mixer) */
+          static I WINAPI w_FSOUND_Stream_PlayEx(I channel, U handle, void *dsp, I paused) { (void)dsp; (void)paused; return w_FSOUND_Stream_Play(channel, handle); }
+
+          /* ---- modul native pengganti: dsetup, crash, luxorres ---- */
+          static U WINAPI w_DSetup11(U *ver, U *rev) { TR("DirectXSetupGetVersion\n"); if (ver) *ver = 0x00040009u; if (rev) *rev = 904; return 1; }
+          static U cd_InitCrashHandler(const char *a, const char *b) { (void)a; (void)b; TR("InitCrashHandler (dilewati)\n"); return 1; }
+          static U cd_mainDLLInit(U a) { (void)a; fprintf(stderr, "[ll] luxorres!mainDLLInit dilewati (mode full/non-trial)\n"); return 1; }
+
+          /* ---- MSVCRT (cdecl). Luxor 1 memakai CRT dinamis, jadi semuanya harus disediakan loader ---- */
+          static char g_iob[96];                    /* _iob: stdin/stdout/stderr (32 byte per FILE di MSVCRT) */
+          static char *g_acmdln;
+          static int g_adjust_fdiv, g_argc = 1, g_commode, g_fmode;
+          static char *g_argv[2]; static char **g_argvp; static char *g_envp[1];
+          static FILE *cd_file(void *f) { char *p = (char *)f; if (p >= g_iob && p < g_iob + sizeof g_iob) { int i = (int)((p - g_iob) / 32); return i == 0 ? stdin : i == 1 ? stdout : stderr; } return (FILE *)f; }
+          static int cd_fprintf(void *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(cd_file(f), fmt, ap); va_end(ap); return r; }
+          static int cd_fflush(void *f) { return f ? fflush(cd_file(f)) : fflush(NULL); }
+          static U cd_fwrite(const void *b, U sz, U n, void *f) { return (U)fwrite(b, sz, n, cd_file(f)); }
+          static U cd_fread(void *b, U sz, U n, void *f) { return (U)fread(b, sz, n, cd_file(f)); }
+          static int cd_fclose(void *f) { return fclose(cd_file(f)); }
+          static int cd_fseek(void *f, long o, int w) { return fseek(cd_file(f), o, w); }
+          static long cd_ftell(void *f) { return ftell(cd_file(f)); }
+          static void *cd_fopen(const char *n, const char *m) { char p[PATH_MAX]; wpath(n, p); void *f = fopen(p, m); TR("fopen(%s,%s) -> %p\n", p, m, f); return f; }
+          static void cd_exit(int c) { fflush(NULL); _exit(c); }
+          static void cd_terminate(void) { fprintf(stderr, "[ll] terminate() dipanggil game\n"); fflush(NULL); _exit(98); }
+          static void cd_purecall(void) { fprintf(stderr, "[ll] _purecall\n"); fflush(NULL); _exit(98); }
+          static int cd_ehandler(U *rec, U *frame, U *ctx, U *dc) { (void)rec; (void)frame; (void)ctx; (void)dc; return 1; } /* ExceptionContinueSearch */
+          static int cd_XcptFilter(U code, void *p) { (void)code; (void)p; return 1; }
+          static void *cd_onexit(void *fn) { return fn; }
+          static void *cd_dllonexit(void *fn, void ***b, void ***e) { (void)b; (void)e; return fn; }
+          static void cd_initterm(void (**s)(void), void (**e)(void)) { for (; s < e; s++) if (*s) (*s)(); }
+          static U cd_controlfp(U nw, U mask) { (void)nw; (void)mask; return 0x9001F; }
+          static void cd_set_app_type(int t) { (void)t; }
+          static void cd_setusermatherr(void *f) { (void)f; }
+          static int *cd_p_argc(void) { return &g_argc; }
+          static char ***cd_p_argv(void) { g_argv[0] = (char *)"C:\\Luxor.exe"; g_argvp = g_argv; return &g_argvp; }
+          static int *cd_p_commode(void) { return &g_commode; }
+          static int *cd_p_fmode(void) { return &g_fmode; }
+          static int cd_getmainargs(int *argc, char ***argv, char ***env, int wild, void *si) {
+              (void)wild; (void)si; g_argv[0] = (char *)"C:\\Luxor.exe"; g_argvp = g_argv;
+              if (argc) *argc = 1; if (argv) *argv = g_argv; if (env) *env = g_envp; return 0;
+          }
+          static U cd_beginthreadex(void *sa, U stack, ThreadFn fn, void *arg, U flags, U *tid) { return w_CreateThread(sa, stack, fn, arg, flags, tid); }
+          static char *cd_strlwr(char *s) { for (char *p = s; *p; p++) *p = (char)tolower((unsigned char)*p); return s; }
+          static uint16_t *cd_wcslwr(uint16_t *s) { for (uint16_t *p = s; *p; p++) if (*p < 128) *p = (uint16_t)tolower(*p); return s; }
+          static int cd_wsprintfW(uint16_t *b, const uint16_t *f, ...) { (void)f; if (b) *b = 0; return 0; }
+          __attribute__((used)) static double cd_acos_helper(double x) { return acos(x); }
+          __attribute__((naked)) static void cd_CIacos(void) {
+              __asm__("movl %esp, %ecx\n\t" "subl $32, %esp\n\t" "andl $-16, %esp\n\t" "movl %ecx, 16(%esp)\n\t"
+                      "fstpl (%esp)\n\t" "call cd_acos_helper\n\t" "movl 16(%esp), %esp\n\t" "ret");
+          }
+          /* _ftol: st0 -> edx:eax, dipotong ke nol (seperti CRT MSVC) */
+          __attribute__((naked)) static void cd_ftol(void) {
+              __asm__("subl $12, %esp\n\t" "fnstcw (%esp)\n\t" "movzwl (%esp), %eax\n\t" "orl $0xC00, %eax\n\t" "movw %ax, 2(%esp)\n\t"
+                      "fldcw 2(%esp)\n\t" "fistpll 4(%esp)\n\t" "fldcw (%esp)\n\t" "movl 4(%esp), %eax\n\t" "movl 8(%esp), %edx\n\t"
+                      "addl $12, %esp\n\t" "ret");
+          }
+          #define XC(label, fn) { label, (void *)(fn) }
+          #endif /* CAN_EXEC (shim Luxor 1) */
+
+          #define X(n) { #n, (void *)w_##n }
+          #define XN(label, n) { label, (void *)w_##n }
+          Shim g_shims[] = {
+              X(RtlUnwind), X(GetLastError), X(TerminateProcess), X(GetCurrentProcess), X(UnhandledExceptionFilter),
+              X(SetUnhandledExceptionFilter), X(IsDebuggerPresent), X(RaiseException), X(FindClose), X(FileTimeToSystemTime),
+              X(FileTimeToLocalFileTime), X(FindFirstFileA), X(FindNextFileA), X(LCMapStringA), X(LCMapStringW), X(GetCPInfo),
+              X(GetProcAddress), X(GetModuleHandleA), X(ExitProcess), X(WriteFile), X(GetStdHandle), X(GetModuleFileNameA),
+              X(FreeEnvironmentStringsA), X(GetEnvironmentStrings), X(FreeEnvironmentStringsW), X(GetEnvironmentStringsW),
+              X(SetHandleCount), X(GetFileType), X(TlsGetValue), X(TlsAlloc), X(TlsSetValue), X(TlsFree), X(SetLastError),
+              X(GetCurrentThreadId), X(HeapDestroy), X(HeapCreate), X(VirtualFree), X(QueryPerformanceCounter), X(GetStartupInfoA),
+              X(GetCurrentProcessId), X(GetSystemTimeAsFileTime), X(HeapSize), X(VirtualAlloc), X(HeapReAlloc), X(GetACP),
+              X(GetOEMCP), X(IsValidCodePage), X(GetConsoleCP), X(GetConsoleMode), X(FlushFileBuffers), X(ReadFile),
+              X(SetFilePointer), X(CloseHandle), X(GetLocaleInfoA), X(GetStringTypeA), X(GetStringTypeW), X(GetUserDefaultLCID),
+              X(EnumSystemLocalesA), X(IsValidLocale), X(FreeLibrary), X(LoadLibraryA), X(GetLocaleInfoW), X(GetTimeZoneInformation),
+              X(WriteConsoleA), X(GetConsoleOutputCP), X(WriteConsoleW), X(SetStdHandle), X(CreateFileA), X(CreateFileW),
+              X(SetEndOfFile), X(CompareStringA), X(CompareStringW), X(SetEnvironmentVariableA), X(GetProcessHeap), X(HeapAlloc),
+              X(GetVersionExA), X(HeapFree), X(GetCommandLineA), X(LeaveCriticalSection), X(EnterCriticalSection),
+              X(DeleteCriticalSection), X(InitializeCriticalSection), X(Sleep), X(MultiByteToWideChar), X(InterlockedExchange),
+              X(InterlockedDecrement), X(InterlockedIncrement), X(GetTickCount), X(IsProcessorFeaturePresent), X(GetFileAttributesA),
+              X(WideCharToMultiByte), X(GetLocalTime), X(CreateThread), X(SetThreadPriority), X(WaitForMultipleObjects),
+              X(TerminateThread), X(CreateMutexA), X(OutputDebugStringA), X(FormatMessageA), X(LocalFree), X(CreateDirectoryA),
+              X(QueryPerformanceFrequency), X(GetCurrentDirectoryA),
+              X(RegOpenKeyA), X(RegQueryValueExA), X(RegCloseKey),
+              X(SHGetFolderPathA), X(SHGetSpecialFolderPathA), X(Direct3DCreate8),
+          #ifdef CAN_EXEC
+              /* USER32 */
+              X(LoadIconA), X(GetAsyncKeyState), X(TranslateMessage), X(DispatchMessageA), X(PeekMessageA),
+              X(FindWindowA), X(SendMessageA), X(DefWindowProcA), X(SetWindowLongA), X(SetWindowPos),
+              X(InvalidateRect), X(RegisterClassExA), X(wsprintfA), X(CreateWindowExA), X(SetForegroundWindow),
+              X(SetFocus), X(EnumDisplaySettingsA), X(GetSystemMetrics), X(MessageBoxA), X(ShowCursor),
+              X(SetCursorPos), X(GetCursorPos), X(ShowWindow), X(ChangeDisplaySettingsA), X(GetWindowRect),
+              X(GetDesktopWindow), X(GetDC), X(LoadCursorA), X(AdjustWindowRectEx),
+              /* GDI32 */
+              X(SetPixelFormat), X(ChoosePixelFormat), X(SwapBuffers),
+              /* OPENGL32 */
+              X(glViewport), X(glScissor), X(glRotatef), X(glTexCoord2f), X(glDeleteTextures),
+              X(glTexParameteri), X(glGetError), X(glTexImage2D), X(glGenTextures), X(glPixelStorei),
+              X(wglDeleteContext), X(wglMakeCurrent), X(glHint), X(glEnable), X(glDisable),
+              X(glCullFace), X(glFrontFace), X(glPointSize), X(glLineWidth), X(glBlendFunc),
+              X(glDepthFunc), X(glClearDepth), X(glClearColor), X(glShadeModel), X(wglCreateContext),
+              X(glClear), X(glOrtho), X(glLoadIdentity), X(glMatrixMode), X(glTranslatef),
+              X(glScalef), X(glPushMatrix), X(glColor4ub), X(glPopAttrib), X(glPushAttrib),
+              X(glBindTexture), X(glEnd), X(glVertex2f), X(glBegin), X(glDrawArrays),
+              X(glDisableClientState), X(glEnableClientState), X(glVertexPointer), X(glPopMatrix),
+              /* fmod.dll (FSOUND legacy) - nama di import table PE pakai mangling
+                 __stdcall MSVC (prefix '_', suffix '@N' = total byte argumen di stack),
+                 BUKAN nama fungsi polos - makanya pakai XN() dengan label eksplisit. */
+              /* ---- Luxor 1: tambahan ---- */
+                  X(AdjustWindowRect), X(BitBlt), X(BringWindowToTop), X(CallNextHookEx), X(CallWindowProcA),
+                  X(ChangeDisplaySettingsExA), X(ClientToScreen), X(ClipCursor), X(CloseClipboard), X(CreateCompatibleBitmap),
+                  X(CreateCompatibleDC), X(CreateDialogParamA), X(CreateProcessA), X(DSetup11), X(DebugBreak),
+                  X(DeleteDC), X(DeleteFileA), X(DeleteObject), X(DescribePixelFormat), X(DestroyWindow),
+                  X(DialogBoxParamA), X(DirectDrawCreateEx), X(DirectDrawEnumerateExA), X(DisableThreadLibraryCalls), X(EmptyClipboard),
+                  X(EnableWindow), X(EndDialog), X(EnumWindows), X(ExitThread), X(ExtractIconA),
+                   X(GetClassNameA), X(GetClientRect), X(GetCurrentThread), X(GetDeviceCaps),
+                  X(GetDiskFreeSpaceA), X(GetDlgItem), X(GetDlgItemTextA), X(GetEnvironmentVariableA), X(GetFileSize),
+                  X(GetFileVersionInfoA), X(GetFileVersionInfoSizeA), X(GetForegroundWindow), X(GetKeyboardType), X(GetMessageA),
+                  X(GetObjectA), X(GetPrivateProfileIntA), X(GetPrivateProfileSectionNamesA), X(GetPrivateProfileStringA), X(GetProfileIntA),
+                  X(GetShortPathNameA), X(GetStockObject), X(GetSystemDefaultLCID), X(GetSystemDirectoryA), X(GetSystemInfo),
+                  X(GetTempFileNameA), X(GetTempPathA), X(GetVersion), X(GetWindowLongA), X(GetWindowTextA),
+                  X(GetWindowThreadProcessId), X(GetWindowsDirectoryA), X(GlobalAlloc), X(GlobalLock), X(GlobalMemoryStatus),
+                  X(GlobalUnlock), X(IsBadCodePtr), X(IsBadReadPtr), X(IsBadStringPtrA), X(IsBadStringPtrW),
+                  X(IsBadWritePtr), X(IsChild), X(IsDialogMessageA), X(IsIconic), X(IsWindow),
+                  X(IsWindowEnabled), X(IsWindowVisible), X(KillTimer), X(LoadStringA), X(LocalAlloc),
+                  X(LocalLock), X(MessageBeep), X(OpenClipboard), X(PostMessageA), X(PostQuitMessage),
+                  X(PostThreadMessageA), X(RegCreateKeyA), X(RegCreateKeyExA), X(RegCreateKeyExW), X(RegDeleteKeyA),
+                  X(RegEnumKeyExA), X(RegOpenKeyExA), X(RegQueryInfoKeyA), X(RegSetValueExA), X(RegSetValueExW),
+                  X(RegisterWindowMessageA), X(ReleaseCapture), X(ReleaseDC), X(ReleaseMutex), X(SelectObject),
+                  X(SendDlgItemMessageA), X(SetActiveWindow), X(SetCapture), X(SetClassLongA), X(SetClipboardData),
+                  X(SetCurrentDirectoryA), X(SetDIBits), X(SetDlgItemTextA), X(SetErrorMode), X(SetFileAttributesA),
+                  X(SetTimer), X(SetWindowTextA), X(SetWindowsHookExA), X(ShellExecuteA), X(ShowWindowAsync),
+                  X(SystemParametersInfoA), X(UnhookWindowsHookEx), X(UnregisterClassA), X(VerQueryValueA), X(VirtualProtect),
+                  X(VirtualQuery), X(WaitForSingleObject), X(WritePrivateProfileSectionA), X(WritePrivateProfileStringA), X(WriteProfileStringA),
+                  X(glColor4ubv), X(glFlush), X(glGetIntegerv), X(glGetString), X(glReadPixels),
+                  X(glTexSubImage2D), X(glVertex2i), X(lstrcatA), X(lstrcmpA), X(lstrcmpiA),
+                  X(lstrcpyA), X(lstrcpynA), X(lstrlenA), X(lstrlenW), X(mixerOpen),
+                  X(mmioClose), X(mmioDescend), X(mmioOpenA), X(mmioRead), X(timeBeginPeriod),
+                  X(timeEndPeriod), X(timeGetTime), X(wglShareLists), X(wglSwapBuffers),
+                  XC("??2@YAPAXI@Z", malloc),
+                  XC("??3@YAXPAX@Z", free),
+                  XC("?terminate@@YAXXZ", cd_terminate),
+                  XC("_CIacos", cd_CIacos),
+                  XC("_XcptFilter", cd_XcptFilter),
+                  XC("__CxxFrameHandler", cd_ehandler),
+                  XC("__dllonexit", cd_dllonexit),
+                  XC("__getmainargs", cd_getmainargs),
+                  XC("__p___argc", cd_p_argc),
+                  XC("__p___argv", cd_p_argv),
+                  XC("__p__commode", cd_p_commode),
+                  XC("__p__fmode", cd_p_fmode),
+                  XC("__set_app_type", cd_set_app_type),
+                  XC("__setusermatherr", cd_setusermatherr),
+                  XC("_acmdln", &g_acmdln),
+                  XC("_adjust_fdiv", &g_adjust_fdiv),
+                  XC("_beginthreadex", cd_beginthreadex),
+                  XC("_controlfp", cd_controlfp),
+                  XC("_except_handler3", cd_ehandler),
+                  XC("_exit", cd_exit),
+                  XC("_ftol", cd_ftol),
+                  XC("_initterm", cd_initterm),
+                  XC("_iob", g_iob),
+                  XC("_onexit", cd_onexit),
+                  XC("_purecall", cd_purecall),
+                  XC("_snprintf", snprintf),
+                  XC("_stricmp", strcasecmp),
+                  XC("_strlwr", cd_strlwr),
+                  XC("_strnicmp", strncasecmp),
+                  XC("_vsnprintf", vsnprintf),
+                  XC("_wcslwr", cd_wcslwr),
+                  XC("abs", abs),
+                  XC("atof", atof),
+                  XC("atoi", atoi),
+                  XC("exit", cd_exit),
+                  XC("fclose", cd_fclose),
+                  XC("fflush", cd_fflush),
+                  XC("fopen", cd_fopen),
+                  XC("fprintf", cd_fprintf),
+                  XC("fread", cd_fread),
+                  XC("free", free),
+                  XC("fseek", cd_fseek),
+                  XC("ftell", cd_ftell),
+                  XC("fwrite", cd_fwrite),
+                  XC("getenv", getenv),
+                  XC("malloc", malloc),
+                  XC("qsort", qsort),
+                  XC("realloc", realloc),
+                  XC("sprintf", sprintf),
+                  XC("sscanf", sscanf),
+                  XC("strncat", strncat),
+                  XC("strncmp", strncmp),
+                  XC("strncpy", strncpy),
+                  XC("strrchr", strrchr),
+                  XC("strstr", strstr),
+                  XC("strtok", strtok),
+                  XC("tmpfile", tmpfile),
+                  XC("tolower", tolower),
+                  XC("wsprintfW", cd_wsprintfW),
+                  XC("dsetup#11", w_DSetup11),
+                  XC("?InitCrashHandler@@YA_NPBD0@Z", cd_InitCrashHandler),
+                  XC("mainDLLInit", cd_mainDLLInit),
+                  XN("_FSOUND_Stream_PlayEx@16", FSOUND_Stream_PlayEx),
+                  XN("_FSOUND_Stream_Play@8", FSOUND_Stream_Play),
+              XN("_FSOUND_SetVolume@8", FSOUND_SetVolume),
+              XN("_FSOUND_StopSound@4", FSOUND_StopSound),
+              XN("_FSOUND_SetPaused@8", FSOUND_SetPaused),
+              XN("_FSOUND_GetVolume@4", FSOUND_GetVolume),
+              XN("_FSOUND_IsPlaying@4", FSOUND_IsPlaying),
+              XN("_FSOUND_Stream_Close@4", FSOUND_Stream_Close),
+              XN("_FSOUND_SetPan@8", FSOUND_SetPan),
+              XN("_FSOUND_Sample_GetMode@4", FSOUND_Sample_GetMode),
+              XN("_FSOUND_SetLoopMode@8", FSOUND_SetLoopMode),
+              XN("_FSOUND_PlaySound@8", FSOUND_PlaySound),
+              XN("_FSOUND_PlaySoundEx@16", FSOUND_PlaySoundEx),
+              XN("_FSOUND_Stream_SetPosition@8", FSOUND_Stream_SetPosition),
+              XN("_FSOUND_Sample_Free@4", FSOUND_Sample_Free),
+              XN("_FSOUND_SetMinHardwareChannels@4", FSOUND_SetMinHardwareChannels),
+              XN("_FSOUND_SetMaxHardwareChannels@4", FSOUND_SetMaxHardwareChannels),
+              XN("_FSOUND_Init@12", FSOUND_Init),
+              XN("_FSOUND_DSP_GetMusicUnit@0", FSOUND_DSP_GetMusicUnit),
+              XN("_FSOUND_Sample_GetLength@4", FSOUND_Sample_GetLength),
+              XN("_FSOUND_Sample_GetDefaults@20", FSOUND_Sample_GetDefaults),
+              XN("_FSOUND_DSP_SetPriority@8", FSOUND_DSP_SetPriority),
+              XN("_FSOUND_GetError@0", FSOUND_GetError),
+              XN("_FSOUND_SetCurrentPosition@8", FSOUND_SetCurrentPosition),
+              XN("_FSOUND_SetFrequency@8", FSOUND_SetFrequency),
+              XN("_FSOUND_Stream_Open@16", FSOUND_Stream_Open),
+              XN("_FSOUND_Close@0", FSOUND_Close),
+              XN("_FSOUND_Sample_Load@20", FSOUND_Sample_Load),
+          #endif
+              { NULL, NULL }
+          };
+
+          /* ------------------------------------------------------------------ */
+          /* TEB / PEB                                                           */
+          /* ------------------------------------------------------------------ */
+          #ifdef CAN_EXEC
+          /* box86 hanya punya 3 slot TLS dan tidak pernah membebaskannya. Karena itu
+             satu slot dipakai bersama semua thread: alamat basisnya tetap per-thread. */
+          static int g_fs_entry = -1;   /* diisi thread utama sebelum thread lain ada */
+          static int set_fs_base(void *base) {
+              struct user_desc ud; memset(&ud, 0, sizeof ud);
+              ud.entry_number = (unsigned)g_fs_entry; ud.base_addr = (unsigned)(uintptr_t)base; ud.limit = 0xfff;
+              ud.seg_32bit = 1; ud.useable = 1;
+              if (syscall(SYS_set_thread_area, &ud) != 0) { perror("[ll] set_thread_area"); return -1; }
+              g_fs_entry = (int)ud.entry_number;
+              unsigned sel = (ud.entry_number << 3) | 3;
+              __asm__ volatile("movw %w0, %%fs" :: "r"(sel)); return 0;
+          }
+          static void setup_thread_teb(size_t stack_bytes) {
+              U *teb = calloc(1, 4096); char probe; uintptr_t top = ((uintptr_t)&probe + 0xfff) & ~(uintptr_t)0xfff;
+              teb[0x00 / 4] = 0xFFFFFFFFu;                 /* ExceptionList: akhir rantai SEH */
+              teb[0x04 / 4] = (U)top;                      /* StackBase  */
+              teb[0x08 / 4] = (U)(top - stack_bytes);      /* StackLimit */
+              teb[0x18 / 4] = (U)(uintptr_t)teb;           /* Self       */
+              teb[0x20 / 4] = (U)getpid(); teb[0x24 / 4] = (U)syscall(SYS_gettid);
+              teb[0x2c / 4] = (U)(uintptr_t)(teb + 0x700 / 4); /* TLS pointer array (kosong) */
+              teb[0x30 / 4] = (U)(uintptr_t)g_peb;
+              if (set_fs_base(teb) != 0) { fprintf(stderr, "[ll] gagal set FS\n"); _exit(97); }
+          }
+          static void segv_handler(int sig, siginfo_t *si, void *ctx) {
+              ucontext_t *uc = ctx;
+              static int n_seh;
+              fprintf(stderr, "[ll] SIGSEGV addr=%p eip=%08x esp=%08x eax=%08x\n", si->si_addr,
+                      (unsigned)uc->uc_mcontext.gregs[REG_EIP], (unsigned)uc->uc_mcontext.gregs[REG_ESP], (unsigned)uc->uc_mcontext.gregs[REG_EAX]);
+              greg_t *r = uc->uc_mcontext.gregs;
+                  crash_where((U)r[REG_EIP]);
+              fprintf(stderr, "[ll] ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x\n",
+                      (unsigned)r[REG_EBX], (unsigned)r[REG_ECX], (unsigned)r[REG_EDX],
+                      (unsigned)r[REG_ESI], (unsigned)r[REG_EDI], (unsigned)r[REG_EBP]);
+              { unsigned t = g_glcnt, k0 = t > 24 ? t - 24 : 0;
+                fprintf(stderr, "[ll] panggilan GL terakhir (total=%u, lama->baru):", t);
+                for (unsigned k = k0; k < t; k++) fprintf(stderr, " %s", g_glring[k & 63] ? g_glring[k & 63] : "?");
+                fprintf(stderr, "\n"); }
+              U eip = (U)r[REG_EIP];
+              if (in_game_code(eip)) { /* di dalam kode modul game */
+                  const uint8_t *c = (const uint8_t *)(uintptr_t)(eip - 64);
+                  fprintf(stderr, "[ll] kode eip-64..eip+31:");
+                  for (int i = 0; i < 96; i++) fprintf(stderr, "%s%02x", i % 16 ? " " : "\n[ll]   ", c[i]);
+                  fprintf(stderr, "\n");
+              }
+              const U *sp = (const U *)(uintptr_t)r[REG_ESP];
+              for (int i = 0; i < 128; i++) {
+                  if (i < 8) fprintf(stderr, "[ll] [esp+%03x] = %08x\n", i * 4, sp[i]);
+                  else if (in_game_code(sp[i])) fprintf(stderr, "[ll] [esp+%03x] = %08x (.text)\n", i * 4, sp[i]);
+              }
+              if (sig == SIGSEGV && in_game_code((U)r[REG_EIP]) && n_seh++ < 32) {
+                  seh_redirect(r, (U)(uintptr_t)si->si_addr); return;
+              }
+              _exit(139);
+          }
+          #endif
+
+          /* ------------------------------------------------------------------ */
+          /* PE loader                                                           */
+          /* ------------------------------------------------------------------ */
+          #pragma pack(push, 1)
+          typedef struct { uint16_t magic; uint8_t pad[58]; uint32_t lfanew; } DosHdr;
+          typedef struct { uint32_t sig; uint16_t machine, nsec; uint32_t ts, symptr, nsym; uint16_t optsize, chars; } CoffHdr;
+          typedef struct { uint16_t magic; uint8_t lmaj, lmin; uint32_t szcode, szinit, szuninit, entry, basecode, basedata, imagebase,
+                           secalign, filealign; uint16_t osmaj, osmin, imaj, imin, ssmaj, ssmin; uint32_t win32ver, sizeimage, sizehdrs, csum;
+                           uint16_t subsys, dllchars; uint32_t stkres, stkcom, heapres, heapcom, ldrflags, ndirs; uint32_t dir[16][2]; } OptHdr;
+          typedef struct { char name[8]; uint32_t vsize, vaddr, rawsize, rawptr, reloc, line; uint16_t nreloc, nline; uint32_t chars; } SecHdr;
+          typedef struct { uint32_t oft, ts, fwd, name, ft; } ImpDesc;
+          #pragma pack(pop)
+
+          static void missing_handler(const char *name) {
+              fprintf(stderr, "\n[ll] IMPORT BELUM ADA SHIM dipanggil: %s\n", name); fflush(NULL); _exit(99);
+          }
+          static uint8_t *g_stub_area; static size_t g_stub_used;
+          static U make_missing_stub(const char *label) {
+          #ifdef CAN_EXEC
+              if (!g_stub_area) {
+                  g_stub_area = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                  if (g_stub_area == MAP_FAILED) { perror("mmap stub"); exit(1); }
+              }
+              uint8_t *s = g_stub_area + g_stub_used; g_stub_used += 16;
+              char *copy = strdup(label); U lab = (U)(uintptr_t)copy; U rel = (U)((uintptr_t)missing_handler - ((uintptr_t)s + 10));
+              s[0] = 0x68; memcpy(s + 1, &lab, 4); s[5] = 0xE8; memcpy(s + 6, &rel, 4);
+              return (U)(uintptr_t)s;
+          #else
+              (void)label; return 0;
+          #endif
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* Loader modul PE: Luxor.exe + DLL milik game                          */
+          /*  - peta tiap modul (base asli kalau kosong, kalau tidak di mana saja)*/
+          /*  - base relocation, tabel export (nama + ordinal), resolusi import   */
+          /*  - DllMain(DLL_PROCESS_ATTACH) berurutan (dependensi dulu)           */
+          /*  DLL sistem (kernel32, user32, msvcrt, ...) + fmod/dsetup/crash/     */
+          /*  luxorres diganti shim native; gfx2d_dx8/dd7 sengaja digagalkan.     */
+          /* ------------------------------------------------------------------ */
+          typedef struct Mod {
+              char name[64]; uint8_t *base; U size; U entry; int is_exe;
+              const U *funcs; const U *names; const uint16_t *ords; U nfuncs, nnames, obase;
+          } Mod;
+          #define MAX_MODS 48
+          static Mod g_mods[MAX_MODS]; static int g_nmods;
+          static Mod *g_initq[MAX_MODS]; static int g_ninit, g_init_next;
+          static int g_tot_ok, g_tot_miss, g_tot_auto;
+
+          static void norm_name(const char *in, char *out, size_t cap) {
+              const char *s = strrchr(in, '\\'); if (!s) s = strrchr(in, '/'); s = s ? s + 1 : in;
+              size_t i = 0; for (; s[i] && i + 1 < cap; i++) out[i] = (char)tolower((unsigned char)s[i]);
+              out[i] = 0;
+          }
+          static Mod *find_mod(const char *n) {
+              char b[64]; norm_name(n, b, sizeof b);
+              for (int i = 0; i < g_nmods; i++) if (!strcmp(g_mods[i].name, b)) return &g_mods[i];
+              return NULL;
+          }
+          static Mod *mod_by_base(U h) {
+              for (int i = 0; i < g_nmods; i++) if ((U)(uintptr_t)g_mods[i].base == h) return &g_mods[i];
+              return NULL;
+          }
+          static int in_game_code(U a) {
+              for (int i = 0; i < g_nmods; i++) { U b = (U)(uintptr_t)g_mods[i].base; if (a >= b && a < b + g_mods[i].size) return 1; }
+              return 0;
+          }
+          static void crash_where(U eip) {
+              for (int i = 0; i < g_nmods; i++) {
+                  U b = (U)(uintptr_t)g_mods[i].base;
+                  if (eip >= b && eip < b + g_mods[i].size) { fprintf(stderr, "[ll] eip ada di modul %s+0x%x (base=%08x)\n", g_mods[i].name, eip - b, b); return; }
+              }
+              fprintf(stderr, "[ll] eip=%08x di luar modul game\n", eip);
+          }
+          static void parse_exports(Mod *m, U rva) {
+              if (!rva) return;
+              const U *d = (const U *)(m->base + rva);
+              m->obase = d[4]; m->nfuncs = d[5]; m->nnames = d[6];
+              m->funcs = (const U *)(m->base + d[7]); m->names = (const U *)(m->base + d[8]); m->ords = (const uint16_t *)(m->base + d[9]);
+          }
+          static void *mod_export(Mod *m, const char *name, U ord) {
+              if (!m->funcs) return NULL;
+              if (name) {
+                  for (U i = 0; i < m->nnames; i++)
+                      if (!strcmp((const char *)(m->base + m->names[i]), name)) { U f = m->funcs[m->ords[i]]; return f ? (void *)(m->base + f) : NULL; }
+                  return NULL;
+              }
+              if (ord < m->obase || ord - m->obase >= m->nfuncs) return NULL;
+              U f = m->funcs[ord - m->obase]; return f ? (void *)(m->base + f) : NULL;
+          }
+          static uint8_t *stub_slot(void) {
+          #ifdef CAN_EXEC
+              if (!g_stub_area) {
+                  g_stub_area = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                  if (g_stub_area == MAP_FAILED) { perror("mmap stub"); exit(1); }
+              }
+              uint8_t *s = g_stub_area + g_stub_used; g_stub_used += 16; return s;
+          #else
+              return NULL;
+          #endif
+          }
+          /* stub "xor eax,eax; ret N" utk fungsi stdcall yang tidak penting (nama _Fungsi@N, dipakai fmod) */
+          static U make_ret_stub(U n) {
+              uint8_t *s = stub_slot(); if (!s) return 0;
+              s[0] = 0x31; s[1] = 0xC0;
+              if (n) { s[2] = 0xC2; s[3] = (uint8_t)(n & 0xFF); s[4] = (uint8_t)(n >> 8); } else s[2] = 0xC3;
+              return (U)(uintptr_t)s;
+          }
+          static Mod *map_image(const char *path, const char *name, int is_exe);
+          static Mod *load_tree(const char *name) {
+              Mod *m = find_mod(name); if (m) return m;
+              char nn[64], win[96], path[PATH_MAX]; norm_name(name, nn, sizeof nn);
+              snprintf(win, sizeof win, "C:\\%s", nn); wpath(win, path);
+              if (access(path, R_OK)) { fprintf(stderr, "[ll] modul tidak ada di folder game: %s\n", nn); return NULL; }
+              return map_image(path, nn, 0);
+          }
+          static void resolve_imports(Mod *m, U imp_rva) {
+              if (!imp_rva) return;
+              int ok = 0, miss = 0, aut = 0;
+              for (ImpDesc *imp = (ImpDesc *)(m->base + imp_rva); imp->name; imp++) {
+                  const char *dll = (const char *)(m->base + imp->name);
+                  char dl[64]; norm_name(dll, dl, sizeof dl);
+                  int native = known_dll(dll) >= 0; Mod *dm = native ? NULL : load_tree(dll);
+                  U *oft = (U *)(m->base + (imp->oft ? imp->oft : imp->ft)); U *ft = (U *)(m->base + imp->ft);
+                  for (; *oft; oft++, ft++) {
+                      char label[160]; void *fn = NULL; int autos = 0;
+                      if (*oft & 0x80000000u) {
+                          U ord = *oft & 0xFFFFu; snprintf(label, sizeof label, "%s!#%u", dl, ord);
+                          if (native) {
+                              char b2[64], key[96]; snprintf(b2, sizeof b2, "%s", dl); char *dot = strrchr(b2, '.'); if (dot) *dot = 0;
+                              snprintf(key, sizeof key, "%s#%u", b2, ord); fn = shim_lookup(key);
+                          } else if (dm) fn = mod_export(dm, NULL, ord);
+                      } else {
+                          const char *nm = (const char *)(m->base + *oft + 2); snprintf(label, sizeof label, "%s!%s", dl, nm);
+                          if (native) {
+                              fn = shim_lookup(nm);
+                              if (!fn && nm[0] == '_' && strrchr(nm, '@') && !strncmp(dl, "fmod", 4)) { fn = (void *)(uintptr_t)make_ret_stub((U)atoi(strrchr(nm, '@') + 1)); autos = 1; }
+                          } else if (dm) fn = mod_export(dm, nm, 0);
+                      }
+                      if (!fn) { miss++; fprintf(stderr, "  [kosong] %s  (diminta oleh %s)\n", label, m->name); }
+                      else if (autos) { aut++; fprintf(stderr, "  [auto-stub] %s\n", label); }
+                      else ok++;
+          #ifdef CAN_EXEC
+                      *ft = fn ? (U)(uintptr_t)fn : make_missing_stub(label);
+          #endif
+                  }
+              }
+              fprintf(stderr, "[ll] import %-16s shim=%3d auto-stub=%2d kosong=%3d\n", m->name, ok, aut, miss);
+              g_tot_ok += ok; g_tot_miss += miss; g_tot_auto += aut;
+          }
+          static Mod *map_image(const char *path, const char *name, int is_exe) {
+              FILE *f = fopen(path, "rb"); if (!f) { perror(path); return NULL; }
+              fseek(f, 0, SEEK_END); size_t fsz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+              uint8_t *buf = malloc(fsz ? fsz : 1);
+              if (!buf || fread(buf, 1, fsz, f) != fsz) { fprintf(stderr, "[ll] baca gagal: %s\n", path); fclose(f); return NULL; }
+              fclose(f);
+              DosHdr *dos = (DosHdr *)buf; if (fsz < 64 || dos->magic != 0x5A4D) { fprintf(stderr, "[ll] bukan MZ: %s\n", path); free(buf); return NULL; }
+              CoffHdr *coff = (CoffHdr *)(buf + dos->lfanew);
+              if (coff->sig != 0x4550 || coff->machine != 0x14c) { fprintf(stderr, "[ll] bukan PE32 x86: %s\n", path); free(buf); return NULL; }
+              OptHdr *opt = (OptHdr *)(coff + 1); if (opt->magic != 0x10b) { fprintf(stderr, "[ll] bukan PE32: %s\n", path); free(buf); return NULL; }
+              SecHdr *sec = (SecHdr *)((uint8_t *)opt + coff->optsize);
+              U pref = opt->imagebase, size = opt->sizeimage;
+              uint8_t *mem = mmap((void *)(uintptr_t)pref, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+              if (mem != MAP_FAILED && (uintptr_t)mem != pref) { munmap(mem, size); mem = MAP_FAILED; }
+              if (mem == MAP_FAILED) {
+                  if (is_exe) { fprintf(stderr, "[ll] tidak bisa memetakan exe di 0x%x (%s)\n", pref, strerror(errno)); exit(1); }
+                  mem = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                  if (mem == MAP_FAILED) { fprintf(stderr, "[ll] mmap gagal utk %s: %s\n", name, strerror(errno)); free(buf); return NULL; }
+              }
+              memcpy(mem, buf, opt->sizehdrs);
+              for (int i = 0; i < coff->nsec; i++) {
+                  size_t n = sec[i].rawsize; if (sec[i].vsize && sec[i].vsize < n) n = sec[i].vsize;
+                  if (sec[i].rawptr + n > fsz) n = fsz > sec[i].rawptr ? fsz - sec[i].rawptr : 0;
+                  memcpy(mem + sec[i].vaddr, buf + sec[i].rawptr, n);
+              }
+              U delta = (U)(uintptr_t)mem - pref, rel_rva = opt->dir[5][0], rel_sz = opt->dir[5][1];
+              if (delta) {
+                  if (!rel_rva) fprintf(stderr, "[ll] PERINGATAN: %s tidak di base aslinya dan tidak punya relocation\n", name);
+                  else {
+                      const uint8_t *r = mem + rel_rva, *end = r + rel_sz;
+                      while (r + 8 <= end) {
+                          U page = *(const U *)r, bsz = *(const U *)(r + 4); if (bsz < 8) break;
+                          const uint16_t *e = (const uint16_t *)(r + 8); U cnt = (bsz - 8) / 2;
+                          for (U i = 0; i < cnt; i++) {
+                              unsigned t = e[i] >> 12, off = e[i] & 0xFFFu;
+                              if (t == 3) *(U *)(mem + page + off) += delta;
+                              else if (t) fprintf(stderr, "[ll] tipe reloc %u tidak didukung (%s)\n", t, name);
+                          }
+                          r += bsz;
+                      }
+                  }
+              }
+              if (opt->dir[9][0]) fprintf(stderr, "[ll] peringatan: %s punya TLS directory (belum didukung)\n", name);
+              U imp_rva = opt->dir[1][0], exp_rva = opt->dir[0][0], entry_rva = opt->entry;
+              if (g_nmods >= MAX_MODS) { fprintf(stderr, "[ll] terlalu banyak modul\n"); free(buf); return NULL; }
+              Mod *m = &g_mods[g_nmods++]; memset(m, 0, sizeof *m);
+              snprintf(m->name, sizeof m->name, "%s", name); m->base = mem; m->size = size; m->is_exe = is_exe;
+              m->entry = entry_rva ? (U)(uintptr_t)mem + entry_rva : 0;
+              free(buf);
+              fprintf(stderr, "[ll] modul %-16s base=%08x (asli=%08x%s) ukuran=%x\n", name, (U)(uintptr_t)mem, pref, delta ? ", DIPINDAH+reloc" : "", size);
+              parse_exports(m, exp_rva);       /* export dulu supaya dependensi melingkar tetap bisa resolve */
+              resolve_imports(m, imp_rva);
+              if (!is_exe && m->entry) g_initq[g_ninit++] = m;
+              return m;
+          }
+          static void run_inits(void) {
+          #ifdef CAN_EXEC
+              while (g_init_next < g_ninit) {
+                  Mod *m = g_initq[g_init_next++];
+                  fprintf(stderr, "[ll] DllMain(%s, ATTACH)...\n", m->name); fflush(NULL);
+                  U r = ((U (WINAPI *)(U, U, U))(uintptr_t)m->entry)((U)(uintptr_t)m->base, 1, 0);
+                  fprintf(stderr, "[ll] DllMain(%s) -> %u\n", m->name, r); fflush(NULL);
+              }
+          #endif
+          }
+          static U load_pe(const char *path) {
+              char nn[64]; norm_name(g_exe_base, nn, sizeof nn);
+              Mod *m = map_image(path, nn, 1); if (!m) exit(1);
+              g_image_base = (U)(uintptr_t)m->base;
+              fprintf(stderr, "[ll] TOTAL import: shim=%d auto-stub=%d kosong=%d, modul dimuat=%d, entry=0x%08x\n",
+                      g_tot_ok, g_tot_auto, g_tot_miss, g_nmods, m->entry);
+              return m->entry;
+          }
+          /* ---- API modul untuk kernel32 (GetModuleHandle/LoadLibrary/GetProcAddress/GetModuleFileName) ---- */
+          static U mod_handle(const char *n) {
+              if (!n) return g_image_base;
+              int i = known_dll(n); if (i >= 0) return 0x7A000000u + (U)i * 0x10000u;
+              Mod *m = find_mod(n); if (m) return (U)(uintptr_t)m->base;
+              t_err = 126; return 0;
+          }
+          static U mod_loadlib(const char *n) {
+              if (!n) return 0;
+              char nn[64]; norm_name(n, nn, sizeof nn);
+              if (!strcmp(nn, "gfx2d_dx8.dll") || !strcmp(nn, "gfx2d_dd7.dll")) {
+                  fprintf(stderr, "[ll] LoadLibrary(%s) sengaja digagalkan -> game pakai gfx2d_ogl.dll\n", nn); t_err = 126; return 0;
+              }
+              int i = known_dll(n); if (i >= 0) { TR("LoadLibraryA(%s) -> shim\n", n); return 0x7A000000u + (U)i * 0x10000u; }
+              Mod *m = load_tree(n); if (!m) { t_err = 126; return 0; }
+              fprintf(stderr, "[ll] LoadLibrary(%s) -> %08x\n", nn, (U)(uintptr_t)m->base);
+              run_inits();
+              return (U)(uintptr_t)m->base;
+          }
+          static void *mod_getproc(U mod, const char *name) {
+              if ((uintptr_t)name < 0x10000) {
+                  Mod *m = mod_by_base(mod); void *f = m ? mod_export(m, NULL, (U)(uintptr_t)name) : NULL;
+                  if (!f) t_err = 127; return f;
+              }
+              void *f = NULL;
+              if (mod >= 0x7A000000u && mod < 0x7B000000u) f = shim_lookup(name);
+              else { Mod *m = mod_by_base(mod); if (m) f = mod_export(m, name, 0); }
+              TR("GetProcAddress(%s) -> %s\n", name, f ? "ok" : "NULL");
+              if (!f) t_err = 127;
+              return f;
+          }
+          static int mod_filename(U mod, char *buf, U size) {
+              Mod *m = (mod && mod != g_image_base) ? mod_by_base(mod) : NULL;
+              snprintf(buf, size, "C:\\%s", m ? m->name : g_exe_base); return 1;
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* v15: --dump-exports FILE -> cetak simbol yang BENAR2 diekspor (dynsym) sebuah ELF32 .so. */
+          #include <elf.h>
+          static int dump_exports(const char *path) {
+              FILE *f = fopen(path, "rb"); if (!f) { perror(path); return 2; }
+              fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+              unsigned char *b = malloc(n); if (!b || fread(b, 1, n, f) != (size_t)n) { fprintf(stderr, "baca gagal\n"); return 2; }
+              fclose(f);
+              Elf32_Ehdr *eh = (Elf32_Ehdr *)b;
+              if (n < (long)sizeof *eh || memcmp(eh->e_ident, ELFMAG, 4) || eh->e_ident[EI_CLASS] != ELFCLASS32) { fprintf(stderr, "bukan ELF32\n"); return 2; }
+              Elf32_Shdr *sh = (Elf32_Shdr *)(b + eh->e_shoff); int cnt = 0;
+              for (int i = 0; i < eh->e_shnum; i++) {
+                  if (sh[i].sh_type != SHT_DYNSYM) continue;
+                  Elf32_Sym *sy = (Elf32_Sym *)(b + sh[i].sh_offset); int ns = sh[i].sh_size / sizeof(Elf32_Sym);
+                  const char *st = (const char *)(b + sh[sh[i].sh_link].sh_offset);
+                  for (int k = 0; k < ns; k++) if (sy[k].st_shndx != SHN_UNDEF && sy[k].st_name) { printf("[exp] %s\n", st + sy[k].st_name); cnt++; }
+              }
+              printf("[exp] TOTAL=%d\n", cnt); return 0;
+          }
+
+          int main(int argc, char **argv) {
+              int i = 1; const char *root = NULL; int dry = 0;
+              if (getenv("LL_TRACE")) g_trace = 1;
+              for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
+                  if (!strcmp(argv[i], "--trace")) g_trace = 1;
+                  else if (!strcmp(argv[i], "--dry")) dry = 1;
+                  else if (!strcmp(argv[i], "--dump-exports") && i + 1 < argc) return dump_exports(argv[++i]);
+                  else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+                  else { fprintf(stderr, "opsi tidak dikenal: %s\n", argv[i]); return 2; }
+              }
+              if (i >= argc) { fprintf(stderr, "pakai: %s [--trace] [--dry] [--root DIR] Luxor.exe [argumen game...]\n(tanpa argumen game, otomatis dipakai: ogl)\n", argv[0]); return 2; }
+              const char *exe = argv[i++];
+              char exe_copy[PATH_MAX]; snprintf(exe_copy, sizeof exe_copy, "%s", exe);
+              snprintf(g_exe_base, sizeof g_exe_base, "%s", basename(exe_copy));
+              if (root) snprintf(g_root, sizeof g_root, "%s", root);
+              else { snprintf(exe_copy, sizeof exe_copy, "%s", exe); snprintf(g_root, sizeof g_root, "%s", dirname(exe_copy)); }
+              { char rp[PATH_MAX]; if (realpath(g_root, rp)) snprintf(g_root, sizeof g_root, "%s", rp); }
+              /* Simpan path ABSOLUT exe SEBELUM chdir, supaya load_pe() tidak mencari
+                 path relatif lama (yang sudah tidak valid lagi) setelah direktori kerja
+                 berubah ke g_root. Bug sebelumnya: load_pe(exe) dipanggil dengan path
+                 relatif asli ("game/Luxor.exe") setelah chdir ke ".../game", sehingga
+                 fopen() mencari ".../game/game/Luxor.exe" yang tidak ada. */
+              char exe_abs[PATH_MAX];
+              if (realpath(exe, exe_abs)) exe = exe_abs;
+              else snprintf(exe_abs, sizeof exe_abs, "%s/%s", g_root, g_exe_base), exe = exe_abs;
+              if (chdir(g_root)) perror("chdir root");
+              int n = snprintf(g_cmdline, sizeof g_cmdline, "\"C:\\%s\"", g_exe_base);
+              /* Luxor 1: tanpa argumen default */
+              for (; i < argc; i++) n += snprintf(g_cmdline + n, sizeof g_cmdline - n, " %s", argv[i]);
+              fprintf(stderr, "[ll] root=%s cmdline=%s\n", g_root, g_cmdline);
+              #ifdef CAN_EXEC
+              g_acmdln = g_cmdline;
+              #endif
+
+              /* handle standar */
+              g_h[1] = (Hd){ H_FD, 0, NULL }; g_h[2] = (Hd){ H_FD, 1, NULL }; g_h[3] = (Hd){ H_FD, 2, NULL };
+
+              U entry = load_pe(exe);
+          #ifdef CAN_EXEC
+              if (dry) return 0;
+              g_peb = calloc(1, 4096); U *peb = g_peb;
+              peb[0x08 / 4] = g_image_base;                       /* ImageBaseAddress */
+              peb[0xA4 / 4] = 5; peb[0xA8 / 4] = 1; ((uint16_t *)peb)[0xAC / 2] = 2600; peb[0xB0 / 4] = 2; /* XP */
+              setup_thread_teb(7u << 20);
+              struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = segv_handler; sa.sa_flags = SA_SIGINFO;
+              sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+              run_inits();   /* DllMain semua DLL game, setelah TEB/SEH siap */
+                  fprintf(stderr, "[ll] lompat ke entry 0x%08x\n", entry);
+              int rc = ((int (WINAPI *)(void))(uintptr_t)entry)();
+              fprintf(stderr, "[ll] entry kembali, rc=%d\n", rc);
+              return rc;
+          #else
+              (void)entry; (void)dry;
+              fprintf(stderr, "[ll] build dry-run: kode tidak dijalankan.\n");
+              return 0;
+          #endif
+          }
+
+          LUXOR_LOADER_EOF
+          wc -l src/luxor1_loader.c
+
+      - name: Compile (mode normal, -m32, CAN_EXEC + SDL2 + GL + mixer aktif)
+        timeout-minutes: 3
+        run: |
+          export PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/i386-linux-gnu/pkgconfig/
+          export PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig
+          SDL_CFLAGS="$(pkg-config --cflags sdl2 SDL2_mixer 2>/dev/null)"
+          SDL_LIBS="$(pkg-config --libs sdl2 SDL2_mixer 2>/dev/null)"
+          if [ -z "$SDL_LIBS" ]; then
+            SDL_CFLAGS=""
+            SDL_LIBS="-L/usr/lib/i386-linux-gnu -lSDL2 -lSDL2_mixer"
+          fi
+          echo "SDL_CFLAGS=$SDL_CFLAGS"
+          echo "SDL_LIBS=$SDL_LIBS"
+          gcc -m32 -O1 -o out_loader src/luxor1_loader.c $SDL_CFLAGS $SDL_LIBS -lGL -lpthread -lm
+          echo "Compile OK (mode normal, -m32, SDL2+GL+mixer linked)"
+          file out_loader
+
+      - name: Compile (mode DRYRUN eksplisit, sebagai pembanding)
+        timeout-minutes: 3
+        run: |
+          gcc -m32 -DDRYRUN -O1 -o out_loader_dry src/luxor1_loader.c -lpthread
+          echo "Compile OK (mode DRYRUN)"
+
+      - name: Jalankan --dry terhadap Luxor3.exe asli
+        run: |
+          if [ -f "game/Luxor.exe" ]; then
+            echo "Ketemu game/Luxor.exe, jalankan --dry terhadap exe asli..."
+            ./out_loader --dry --trace game/Luxor.exe
+          else
+            echo "!! game/Luxor.exe tidak ditemukan di repo setelah checkout."
+            exit 1
+          fi
+
+      - name: Install cross-compiler armhf untuk shim EGL native
+        timeout-minutes: 3
+        run: |
+          sudo apt-get install -y gcc-arm-linux-gnueabihf
+
+      - name: "Tulis + compile eglshim.c (armhf, native)"
+        timeout-minutes: 3
+        run: |
+          mkdir -p src
+          cat > src/eglshim.c <<'EGLSHIM_EOF'
+          /*
+           * eglshim.c (armhf, NATIVE) - shim EGL utk SDL_VIDEO_EGL_DRIVER.
+           * Meneruskan semua egl* ke libEGL asli (Mali). Setelah eglMakeCurrent pertama yang
+           * berhasil, memanggil set_getprocaddress() + initialize_gl4es() milik gl4es supaya
+           * gl4es memakai context GLES yang sudah dibuat SDL. Loader x86 tidak bisa memanggil
+           * fungsi ini sendiri (box86 hanya membuat jembatan utk fungsi yang ada di tabelnya).
+           */
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          typedef unsigned (*fn_t)(unsigned, unsigned, unsigned, unsigned, unsigned);
+          static void *g_real;
+          static void *real_sym(const char *n) {
+              if (!g_real) {
+                  const char *p = getenv("LUXOR_REAL_EGL");
+                  g_real = dlopen(p ? p : "/usr/lib32/libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+                  if (!g_real) g_real = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+                  dprintf(2, "[shim] libEGL asli=%p\n", g_real);
+              }
+              return g_real ? dlsym(g_real, n) : NULL;
+          }
+          #define FWD(n) unsigned n(unsigned a, unsigned b, unsigned c, unsigned d, unsigned e) { \
+              static fn_t f; if (!f) f = (fn_t)real_sym(#n); \
+              if (!f) { dprintf(2, "[shim] %s tidak ada di libEGL asli\n", #n); return 0; } \
+              return f(a, b, c, d, e); }
+          FWD(eglGetError) FWD(eglGetDisplay) FWD(eglInitialize) FWD(eglTerminate) FWD(eglQueryString)
+          FWD(eglGetConfigs) FWD(eglChooseConfig) FWD(eglGetConfigAttrib) FWD(eglCreateWindowSurface)
+          FWD(eglCreatePbufferSurface) FWD(eglCreatePixmapSurface) FWD(eglDestroySurface) FWD(eglQuerySurface)
+          FWD(eglBindAPI) FWD(eglQueryAPI) FWD(eglWaitClient) FWD(eglReleaseThread) FWD(eglSurfaceAttrib)
+          FWD(eglBindTexImage) FWD(eglReleaseTexImage) FWD(eglSwapInterval) FWD(eglCreateContext)
+          FWD(eglDestroyContext) FWD(eglQueryContext) FWD(eglWaitGL) FWD(eglWaitNative) FWD(eglSwapBuffers)
+          FWD(eglCopyBuffers) FWD(eglGetCurrentContext) FWD(eglGetCurrentSurface) FWD(eglGetCurrentDisplay)
+          FWD(eglGetProcAddress)
+
+          static int g_init;
+          static void gl4es_init(void) {
+              if (g_init) return;
+              g_init = 1;
+              const char *p = getenv("LUXOR_GL4ES"); if (!p) p = "/usr/lib32/gl4es/libGL.so.1";
+              void *h = dlopen(p, RTLD_NOW);
+              void (*setgp)(void *) = h ? (void (*)(void *))dlsym(h, "set_getprocaddress") : NULL;
+              void (*ini)(void)     = h ? (void (*)(void))dlsym(h, "initialize_gl4es") : NULL;
+              dprintf(2, "[shim] gl4es=%s h=%p set_getprocaddress=%p initialize_gl4es=%p\n", p, h, (void *)setgp, (void *)ini);
+              if (setgp && !getenv("LUXOR_NOSET")) { setgp(real_sym("eglGetProcAddress")); dprintf(2, "[shim] set_getprocaddress ok\n"); }
+              if (ini) { dprintf(2, "[shim] initialize_gl4es...\n"); ini(); dprintf(2, "[shim] initialize_gl4es selesai\n"); }
+          }
+          unsigned eglMakeCurrent(unsigned d, unsigned s1, unsigned s2, unsigned c) {
+              static fn_t f; if (!f) f = (fn_t)real_sym("eglMakeCurrent");
+              unsigned r = f ? f(d, s1, s2, c, 0) : 0;
+              dprintf(2, "[shim] eglMakeCurrent ctx=0x%x -> %u\n", c, r);
+              if (r && c) gl4es_init();
+              return r;
+          }
+
+          EGLSHIM_EOF
+          arm-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall -o libeglshim.so src/eglshim.c -ldl
+          file libeglshim.so
+          echo "== versi glibc yang dibutuhkan shim =="
+          arm-linux-gnueabihf-objdump -T libeglshim.so | grep -o 'GLIBC_[0-9.]*' | sort -uV
+
+      - name: Upload binary hasil compile
+        uses: actions/upload-artifact@v4
+        with:
+          name: luxor1-loader-x86-binary-v1
+          path: |
+            out_loader
+            out_loader_dry
+            libeglshim.so
+          retention-days: 30
+
+      - name: Summary
+        run: |
+          echo "## Hasil test luxor1_loader v1" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Target: semua modul Luxor 1 termuat, kosong=0 di baris TOTAL import." >> "$GITHUB_STEP_SUMMARY"
+          echo "Lihat log step 'Jalankan --dry terhadap Luxor3.exe asli' utk konfirmasi." >> "$GITHUB_STEP_SUMMARY"
