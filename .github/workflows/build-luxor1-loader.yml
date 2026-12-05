@@ -102,6 +102,7 @@ jobs:
           static void crash_where(U eip);
           static const char *mod_label(U a, char *buf, size_t n);
           static void run_inits(void);
+          static void dump_maps_for(U a);
 
 
           static int g_trace;
@@ -1163,7 +1164,6 @@ jobs:
           #define ST11(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, U a10) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; return (U)(v); }
           #define ST12(nm, v) static U WINAPI w_##nm(U a0, U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, U a10, U a11) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; return (U)(v); }
           ST4(AdjustWindowRect, 1)
-          ST1(BringWindowToTop, 1)
           ST4(CallNextHookEx, 0)
           ST1(ClipCursor, 1)
           ST2(ClientToScreen, 1)
@@ -1196,7 +1196,6 @@ jobs:
           ST0(ReleaseCapture, 1)
           ST2(ReleaseDC, 1)
           ST5(SendDlgItemMessageA, 0)
-          ST1(SetActiveWindow, 0)
           ST1(SetCapture, 0)
           ST3(SetClassLongA, 0)
           ST2(SetClipboardData, 0)
@@ -1452,6 +1451,8 @@ jobs:
           static U WINAPI w_wglShareLists(U a, U b) { (void)a; (void)b; return 1; }
           static U WINAPI w_wglSwapBuffers(U hdc) { return w_SwapBuffers(hdc); }
 
+          static U WINAPI w_SetActiveWindow(U h) { (void)h; fprintf(stderr, "[ll] SetActiveWindow\n"); fflush(NULL); return 0; }
+          static U WINAPI w_BringWindowToTop(U h) { (void)h; fprintf(stderr, "[ll] BringWindowToTop\n"); fflush(NULL); return 1; }
           /* fmod: PlayEx dipetakan ke Stream_Play (musik lewat SDL2_mixer) */
           static I WINAPI w_FSOUND_Stream_PlayEx(I channel, U handle, void *dsp, I paused) { (void)dsp; (void)paused; return w_FSOUND_Stream_Play(channel, handle); }
 
@@ -1730,7 +1731,7 @@ jobs:
               fprintf(stderr, "[ll] SIGSEGV addr=%p eip=%08x esp=%08x eax=%08x\n", si->si_addr,
                       (unsigned)uc->uc_mcontext.gregs[REG_EIP], (unsigned)uc->uc_mcontext.gregs[REG_ESP], (unsigned)uc->uc_mcontext.gregs[REG_EAX]);
               greg_t *r = uc->uc_mcontext.gregs;
-                  crash_where((U)r[REG_EIP]);
+                  crash_where((U)r[REG_EIP]); dump_maps_for((U)r[REG_EIP]);
               fprintf(stderr, "[ll] ebx=%08x ecx=%08x edx=%08x esi=%08x edi=%08x ebp=%08x\n",
                       (unsigned)r[REG_EBX], (unsigned)r[REG_ECX], (unsigned)r[REG_EDX],
                       (unsigned)r[REG_ESI], (unsigned)r[REG_EDI], (unsigned)r[REG_EBP]);
@@ -1830,6 +1831,11 @@ jobs:
                   if (a >= b && a < b + g_mods[i].size) { snprintf(buf, n, "%s+0x%x", g_mods[i].name, a - b); return buf; }
               }
               snprintf(buf, n, "?"); return buf;
+          }
+          static void dump_maps_for(U a) {
+              FILE *f = fopen("/proc/self/maps", "r"); if (!f) return; char l[300];
+              while (fgets(l, sizeof l, f)) { unsigned long lo, hi; if (sscanf(l, "%lx-%lx", &lo, &hi) == 2 && a >= lo && a < hi) fprintf(stderr, "[ll] maps(eip): %s", l); }
+              fclose(f);
           }
           static void crash_where(U eip) {
               for (int i = 0; i < g_nmods; i++) {
