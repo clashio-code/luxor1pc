@@ -1,4 +1,4 @@
-name: Test luxor1_loader v5 (log musik + callback akhir lagu; suara FMOD via SDL2_mixer + antrean GL; Luxor 1 - loader DLL PE + relokasi + shim MSVCRT/INI, base dari luxor_loader v20) - compile + dry-run
+name: Test luxor1_loader v6 (musik multi-stream; suara FMOD via SDL2_mixer + antrean GL; Luxor 1 - loader DLL PE + relokasi + shim MSVCRT/INI, base dari luxor_loader v20) - compile + dry-run
 
 # Luxor 1 (MumboJumbo 2005): Luxor.exe + 16 DLL game (core, gfx2d, gfx2d_ogl, ui2, snd3d, ...).
 # Dibangun di atas luxor_loader v20 (Luxor 3). Tambahan utama v1:
@@ -1171,11 +1171,18 @@ jobs:
           /* log kejadian musik (v5): nama file, play, stop, volume */
           #define MLOG(...) do { static int n_; if (n_++ < 80) { fprintf(stderr, "[mus] " __VA_ARGS__); } } while (0)
           typedef U (WINAPI *fs_streamcb_t)(void *stream, void *buf, int len, void *user);
-          typedef struct { char name[96]; I ch; fs_streamcb_t endcb; void *enduser; Mix_Music *m; void *data; U user; I vol, order, orders, loop, type; } FsSong;
+          typedef struct { char name[96]; I ch; fs_streamcb_t endcb; void *enduser; Mix_Music *m; Mix_Chunk *c; int slot, cached; void *data; U user; I vol, order, orders, loop, type; } FsSong;
           static FsSample g_samples[FS_MAX_SAMPLES];
           static int g_sample_next;
-          static FsSong *g_stream;            /* satu stream aktif */
-          static const void *g_playing;       /* FsSong yang sedang memakai jalur musik SDL_mixer */
+          static const void *g_playing;       /* lagu FMUSIC yang memakai jalur Mix_Music */
+          /* v6: stream = Mix_Chunk di channel khusus 0..FS_NSTREAM-1, jadi bisa jalan bersamaan dgn volume sendiri2.
+           * Channel efek suara = FS_NSTREAM..FS_TOTAL-1. */
+          #define FS_NSTREAM 8
+          #define FS_TOTAL (FS_NSTREAM + FS_NCH)
+          #define FS_NCACHE 32
+          static FsSong *g_slot[FS_NSTREAM];
+          static void fs_stream_stop(FsSong *s);
+          static struct { char name[96]; Mix_Chunk *c; } g_cache[FS_NCACHE];
           static int g_audio_ready;
           static int g_next_ch = FS_STREAM_CH;   /* tiap lagu punya nomor channel sendiri */
 
@@ -1195,7 +1202,8 @@ jobs:
                   fprintf(stderr, "[snd] Mix_OpenAudio gagal: %s\n", SDL_GetError());
                   return; /* game jalan tanpa suara */
               }
-              Mix_AllocateChannels(FS_NCH);
+              Mix_AllocateChannels(FS_TOTAL);
+              Mix_ReserveChannels(FS_NSTREAM); /* Mix_PlayChannel(-1) tidak memakai channel stream */
               g_audio_ready = 1;
               fprintf(stderr, "[snd] audio siap, dukungan format=0x%x\n", got);
           }
@@ -1244,7 +1252,7 @@ jobs:
               fprintf(stderr, "[snd] callback file game: %s\n", ok ? "dipakai" : "tidak ada");
               return 1;
           }
-          static void WINAPI w_FSOUND_Close(void) { if (g_audio_ready) { Mix_HaltChannel(-1); Mix_HaltMusic(); } g_playing = NULL; }
+          static void WINAPI w_FSOUND_Close(void) { for (int i = 0; i < FS_NSTREAM; i++) fs_stream_stop(g_slot[i]); if (g_audio_ready) { Mix_HaltChannel(-1); Mix_HaltMusic(); } g_playing = NULL; }
           static I WINAPI w_FSOUND_GetError(void) { return 0; }
           static U WINAPI w_FSOUND_SetMinHardwareChannels(I n) { (void)n; return 1; }
           static U WINAPI w_FSOUND_SetMaxHardwareChannels(I n) { (void)n; return 1; }
@@ -1260,7 +1268,15 @@ jobs:
           static U WINAPI w_FSOUND_SetDriver(I d) { (void)d; return 1; }
           static U WINAPI w_FSOUND_SetOutput(I t) { (void)t; return 1; }
 
-          static FsSong *fs_cur(I ch) { FsSong *s = (FsSong *)g_playing; return (s && s->ch == ch) ? s : NULL; }
+          static FsSong *fs_cur(I ch) {
+              for (int i = 0; i < FS_NSTREAM; i++) if (g_slot[i] && g_slot[i]->ch == ch) return g_slot[i];
+              return NULL;
+          }
+          static void fs_stream_stop(FsSong *s) {
+              if (s && s->slot >= 0) { int i = s->slot; s->slot = -1; g_slot[i] = NULL; Mix_HaltChannel(i); }
+          }
+          /* lakukan op ke semua channel efek (FSOUND_ALL / -1) tanpa menyentuh stream */
+          #define FS_EACH_SFX(i) for (int i = FS_NSTREAM; i < FS_TOTAL; i++)
 
           /* ---- Sample ---- */
           static FsSample *fs_smp(U handle) { int i = (I)handle - 1; return (i >= 0 && i < FS_MAX_SAMPLES && g_samples[i].c) ? &g_samples[i] : NULL; }
@@ -1296,7 +1312,7 @@ jobs:
           /* ---- Channel ---- */
           static I fs_play(I channel, U handle, int paused) {
               FsSample *s = fs_smp(handle); if (!s) return -1;
-              int want = (channel >= 0 && channel < FS_NCH) ? channel : -1;
+              int want = (channel >= FS_NSTREAM && channel < FS_TOTAL) ? channel : -1;
               int ch = Mix_PlayChannel(want, s->c, (s->mode & FS_LOOP_NORMAL) ? -1 : 0);
               if (ch < 0) return -1;
               Mix_Volume(ch, fs_vol_to_sdl(s->vol)); fs_pan(ch, s->pan);
@@ -1305,50 +1321,66 @@ jobs:
           }
           static I WINAPI w_FSOUND_PlaySound(I channel, U handle) { return fs_play(channel, handle, 0); }
           static I WINAPI w_FSOUND_PlaySoundEx(I channel, U handle, void *dsp, I paused) { (void)dsp; return fs_play(channel, handle, paused & 0xFF); }
+          static int fs_sfx(I ch) { return ch >= FS_NSTREAM && ch < FS_TOTAL; }
           static U WINAPI w_FSOUND_StopSound(I ch) {
-              FsSong *s = (FsSong *)g_playing;
-              if (ch >= FS_STREAM_CH || ch == -3) {
-                  MLOG("StopSound(%d), sedang main: %s ch=%d\n", ch, s ? s->name : "-", s ? s->ch : -1);
-                  if (s && (ch == -3 || s->ch == ch)) { g_playing = NULL; Mix_HaltMusic(); }
+              if (ch >= FS_STREAM_CH) {
+                  FsSong *s = fs_cur(ch);
+                  MLOG("StopSound(%d) %s\n", ch, s ? s->name : "(tidak aktif)");
+                  fs_stream_stop(s);
+              } else if (fs_sfx(ch)) Mix_HaltChannel(ch);
+              else if (ch < 0) {
+                  FS_EACH_SFX(i) Mix_HaltChannel(i);
+                  if (ch == -3) for (int i = 0; i < FS_NSTREAM; i++) fs_stream_stop(g_slot[i]);
               }
-              if (ch < FS_STREAM_CH) Mix_HaltChannel(ch < 0 ? -1 : ch);
               return 1;
           }
           static U WINAPI w_FSOUND_SetPaused(I ch, U paused) {
               int p = paused & 0xFF;
               if (ch >= FS_STREAM_CH) {
-                  MLOG("SetPaused(%d, %d)%s\n", ch, p, fs_cur(ch) ? "" : " (bukan lagu aktif)");
-                  if (fs_cur(ch)) { if (p) Mix_PauseMusic(); else Mix_ResumeMusic(); }
+                  FsSong *s = fs_cur(ch);
+                  if (s) { if (p) Mix_Pause(s->slot); else Mix_Resume(s->slot); }
                   return 1;
               }
-              if (p) Mix_Pause(ch < 0 ? -1 : ch); else Mix_Resume(ch < 0 ? -1 : ch);
+              if (fs_sfx(ch)) { if (p) Mix_Pause(ch); else Mix_Resume(ch); }
+              else if (ch < 0) {
+                  FS_EACH_SFX(i) { if (p) Mix_Pause(i); else Mix_Resume(i); }
+                  if (ch == -3) for (int i = 0; i < FS_NSTREAM; i++) if (g_slot[i]) { if (p) Mix_Pause(i); else Mix_Resume(i); }
+              }
               return 1;
           }
-          static U WINAPI w_FSOUND_GetPaused(I ch) { return ch >= FS_STREAM_CH ? (fs_cur(ch) ? (U)Mix_PausedMusic() : 0) : ch >= 0 ? (U)Mix_Paused(ch) : 0; }
-          static U WINAPI w_FSOUND_IsPlaying(I ch) { return ch >= FS_STREAM_CH ? (fs_cur(ch) ? (U)Mix_PlayingMusic() : 0) : ch >= 0 && ch < FS_NCH ? (U)Mix_Playing(ch) : 0; }
+          static U WINAPI w_FSOUND_GetPaused(I ch) {
+              if (ch >= FS_STREAM_CH) { FsSong *s = fs_cur(ch); return s ? (U)Mix_Paused(s->slot) : 0; }
+              return fs_sfx(ch) ? (U)Mix_Paused(ch) : 0;
+          }
+          static U WINAPI w_FSOUND_IsPlaying(I ch) {
+              if (ch >= FS_STREAM_CH) { FsSong *s = fs_cur(ch); return s ? (U)Mix_Playing(s->slot) : 0; }
+              return fs_sfx(ch) ? (U)Mix_Playing(ch) : 0;
+          }
           static U WINAPI w_FSOUND_SetVolume(I ch, I vol) {
               if (ch >= FS_STREAM_CH) {
                   FsSong *s = fs_cur(ch);
-                  static int last = -1; if (vol != last && (vol == 0 || vol >= 250 || last < 0)) MLOG("SetVolume(%d, %d)%s\n", ch, vol, s ? "" : " (bukan lagu aktif)");
-                  last = vol;
-                  if (s) { s->vol = (vol < 0 ? 0 : vol > 255 ? 255 : vol) * 256 / 255; Mix_VolumeMusic(fs_vol_to_sdl(vol)); }
+                  if (!s) return 1;
+                  int v = vol < 0 ? 0 : vol > 255 ? 255 : vol;
+                  if ((v == 0) != (s->vol == 0)) MLOG("volume ch=%d %s -> %d\n", ch, s->name, v);
+                  s->vol = v; Mix_Volume(s->slot, fs_vol_to_sdl(v));
                   return 1;
               }
-              Mix_Volume(ch < 0 ? -1 : ch, fs_vol_to_sdl(vol));
+              if (fs_sfx(ch)) Mix_Volume(ch, fs_vol_to_sdl(vol));
+              else if (ch < 0) FS_EACH_SFX(i) Mix_Volume(i, fs_vol_to_sdl(vol));
               return 1;
           }
           static I WINAPI w_FSOUND_GetVolume(I ch) {
-              if (ch >= FS_STREAM_CH) { FsSong *s = fs_cur(ch); return s ? s->vol * 255 / 256 : 0; }
-              return (ch >= 0 ? Mix_Volume(ch, -1) : 128) * 255 / 128;
+              if (ch >= FS_STREAM_CH) { FsSong *s = fs_cur(ch); return s ? s->vol : 0; }
+              return (fs_sfx(ch) ? Mix_Volume(ch, -1) : 128) * 255 / 128;
           }
           static U WINAPI w_FSOUND_SetMute(I ch, U mute) {
-              static int saved[FS_NCH];
-              if (ch < 0 || ch >= FS_NCH) return 1;
+              static int saved[FS_TOTAL];
+              if (!fs_sfx(ch)) return 1;
               if (mute & 0xFF) { int v = Mix_Volume(ch, -1); if (v) saved[ch] = v; Mix_Volume(ch, 0); }
               else if (saved[ch]) { Mix_Volume(ch, saved[ch]); saved[ch] = 0; }
               return 1;
           }
-          static U WINAPI w_FSOUND_SetPan(I ch, I pan) { if (ch >= 0 && ch < FS_NCH) fs_pan(ch, pan); return 1; }
+          static U WINAPI w_FSOUND_SetPan(I ch, I pan) { if (fs_sfx(ch)) fs_pan(ch, pan); return 1; }
           static U WINAPI w_FSOUND_SetPriority(I ch, I p) { (void)ch;(void)p; return 1; }
           static U WINAPI w_FSOUND_SetFrequency(I ch, I freq) { (void)ch;(void)freq; return 1; } /* pitch tidak didukung SDL_mixer */
           static I WINAPI w_FSOUND_GetFrequency(I ch) { (void)ch; return 44100; }
@@ -1374,7 +1406,7 @@ jobs:
               if (!m) { FLOG("decode musik gagal (%zu byte): %s\n", n, SDL_GetError()); free(d); return NULL; }
               FsSong *s = calloc(1, sizeof *s);
               if (!s) { Mix_FreeMusic(m); free(d); return NULL; }
-              s->m = m; s->data = d; s->ch = g_next_ch++;
+              s->m = m; s->data = d; s->slot = -1; s->ch = g_next_ch++;
               snprintf(s->name, sizeof s->name, "%s", (mode & FS_LOADMEMORY) ? "(memori)" : name); s->vol = 256; s->loop = 1;
               s->orders = fs_orders(d, n, &s->type);
               MLOG("muat ch=%d %s (%zu byte, mode=0x%x)\n", s->ch, s->name, n, mode);
@@ -1382,9 +1414,12 @@ jobs:
           }
           static void fs_song_free(FsSong *s) {
               if (!s) return;
-              MLOG("tutup ch=%d %s%s\n", s->ch, s->name, g_playing == s ? " (sedang main)" : "");
+              MLOG("tutup ch=%d %s\n", s->ch, s->name);
               if (g_playing == s) { g_playing = NULL; Mix_HaltMusic(); }
-              Mix_FreeMusic(s->m); free(s->data); free(s);
+              fs_stream_stop(s);
+              if (s->m) Mix_FreeMusic(s->m);
+              if (s->c && !s->cached) Mix_FreeChunk(s->c);
+              free(s->data); free(s);
           }
           static int fs_song_start(FsSong *s, int loops) {
               if (Mix_PlayMusic(s->m, loops) != 0) { FLOG("Mix_PlayMusic gagal: %s\n", SDL_GetError()); return 0; }
@@ -1393,19 +1428,49 @@ jobs:
               return 1;
           }
 
-          /* ---- Stream ---- */
+          /* ---- Stream: decode penuh ke PCM (disimpan per nama file supaya buka ulang tidak decode lagi) ---- */
           static FsSong *WINAPI w_FSOUND_Stream_Open(const char *name, U mode, I off, I len) {
-              FsSong *s = fs_song_load(name, mode, off, len);
-              if (s) { s->loop = (mode & FS_LOOP_NORMAL) != 0; g_stream = s; }
+              ensure_audio(); if (!g_audio_ready) return NULL;
+              int mem = (mode & FS_LOADMEMORY) != 0, i = 0, cached = 0;
+              const char *key = mem ? "(memori)" : name;
+              if (!key) return NULL;
+              Mix_Chunk *c = NULL;
+              if (!mem && off == 0 && len == 0)
+                  for (i = 0; i < FS_NCACHE && g_cache[i].c; i++)
+                      if (!strcmp(g_cache[i].name, key)) { c = g_cache[i].c; cached = 1; break; }
+              if (!c) {
+                  size_t n = 0; void *d = fs_load(name, mode, off, len, &n);
+                  if (!d) return NULL;
+                  c = Mix_LoadWAV_RW(SDL_RWFromConstMem(d, (int)n), 1);
+                  free(d);
+                  if (!c) { FLOG("decode stream gagal: %s\n", SDL_GetError()); return NULL; }
+                  if (!mem && off == 0 && len == 0 && i < FS_NCACHE && strlen(key) < sizeof g_cache[0].name) {
+                      strcpy(g_cache[i].name, key); g_cache[i].c = c; cached = 1;
+                  }
+                  MLOG("decode %s: %u KB PCM\n", key, (unsigned)(c->alen / 1024));
+              }
+              FsSong *s = calloc(1, sizeof *s);
+              if (!s) { if (!cached) Mix_FreeChunk(c); return NULL; }
+              s->c = c; s->cached = cached; s->slot = -1; s->ch = g_next_ch++; s->vol = 255;
+              s->loop = (mode & FS_LOOP_NORMAL) != 0;
+              snprintf(s->name, sizeof s->name, "%s", key);
+              MLOG("buka ch=%d %s\n", s->ch, s->name);
               return s;
           }
-          static U WINAPI w_FSOUND_Stream_Close(FsSong *s) { if (s == g_stream) g_stream = NULL; fs_song_free(s); return 1; }
+          static U WINAPI w_FSOUND_Stream_Close(FsSong *s) { fs_song_free(s); return 1; }
           static I WINAPI w_FSOUND_Stream_Play(I channel, FsSong *s) {
-              (void)channel; if (!s) return -1;
-              g_stream = s; s->vol = 256;
-              return fs_song_start(s, s->loop ? -1 : 0) ? s->ch : -1;
+              (void)channel; if (!s || !s->c) return -1;
+              int i = s->slot;
+              if (i < 0) for (i = 0; i < FS_NSTREAM && g_slot[i]; i++) {}
+              if (i >= FS_NSTREAM) { MLOG("channel stream habis, %s tidak diputar\n", s->name); return -1; }
+              s->vol = 255; Mix_Volume(i, 128); Mix_SetPanning(i, 255, 255);
+              if (Mix_PlayChannel(i, s->c, s->loop ? -1 : 0) < 0) { FLOG("putar stream gagal: %s\n", SDL_GetError()); return -1; }
+              Mix_Resume(i);
+              g_slot[i] = s; s->slot = i;
+              MLOG("putar ch=%d %s slot=%d\n", s->ch, s->name, i);
+              return s->ch;
           }
-          static U WINAPI w_FSOUND_Stream_SetPosition(FsSong *s, U pos) { if (!s || g_playing != s) return 0; Mix_SetMusicPosition(pos / 1000.0); return 1; }
+          static U WINAPI w_FSOUND_Stream_SetPosition(FsSong *s, U pos) { (void)s; if (pos) MLOG("SetPosition(%u) belum didukung\n", pos); return 1; }
           static U WINAPI w_FSOUND_Stream_SetMode(FsSong *s, U mode) { if (s) s->loop = (mode & FS_LOOP_NORMAL) != 0; return 1; }
           static I WINAPI w_FSOUND_Stream_GetOpenState(FsSong *s) { return s ? 0 : -3; }
           static U WINAPI w_FSOUND_Stream_SetEndCallback(FsSong *s, void *cb, void *u) {
@@ -1416,11 +1481,13 @@ jobs:
 
           /* Dipanggil dari SwapBuffers (thread game, bukan thread audio): teruskan callback akhir lagu. */
           static void snd_poll(void) {
-              FsSong *s = (FsSong *)g_playing;
-              if (!s || Mix_PlayingMusic()) return;
-              g_playing = NULL;
-              MLOG("selesai ch=%d %s, callback=%s\n", s->ch, s->name, s->endcb ? "dipanggil" : "tidak ada");
-              if (s->endcb) s->endcb(s, NULL, 0, s->enduser); /* s boleh dibebaskan di dalam callback */
+              for (int i = 0; i < FS_NSTREAM; i++) {
+                  FsSong *s = g_slot[i];
+                  if (!s || Mix_Playing(i)) continue;
+                  g_slot[i] = NULL; s->slot = -1;
+                  MLOG("selesai ch=%d %s, callback=%s\n", s->ch, s->name, s->endcb ? "dipanggil" : "tidak ada");
+                  if (s->endcb) s->endcb(s, NULL, 0, s->enduser); /* s boleh dibebaskan di dalam callback */
+              }
           }
 
           /* ---- FMUSIC ---- */
@@ -1777,7 +1844,7 @@ jobs:
           static U WINAPI w_SetActiveWindow(U h) { (void)h; fprintf(stderr, "[ll] SetActiveWindow\n"); fflush(stderr); return 0; }
           static U WINAPI w_BringWindowToTop(U h) { (void)h; { static const char m[] = "[ll] BringWindowToTop\n"; ssize_t w = write(2, m, sizeof m - 1); (void)w; } return 1; }
           /* fmod: PlayEx dipetakan ke Stream_Play (musik lewat SDL2_mixer) */
-          static I WINAPI w_FSOUND_Stream_PlayEx(I channel, FsSong *st, void *dsp, I paused) { (void)dsp; I r = w_FSOUND_Stream_Play(channel, st); if (r >= 0 && (paused & 0xFF)) Mix_PauseMusic(); return r; }
+          static I WINAPI w_FSOUND_Stream_PlayEx(I channel, FsSong *st, void *dsp, I paused) { (void)dsp; I r = w_FSOUND_Stream_Play(channel, st); if (r >= 0 && (paused & 0xFF)) w_FSOUND_SetPaused(r, 1); return r; }
 
           /* ---- modul native pengganti: dsetup, crash, luxorres ---- */
           static U WINAPI w_DSetup11(U *ver, U *rev) { TR("DirectXSetupGetVersion\n"); if (ver) *ver = 0x00040009u; if (rev) *rev = 904; return 1; }
@@ -2665,7 +2732,7 @@ jobs:
       - name: Upload binary hasil compile
         uses: actions/upload-artifact@v4
         with:
-          name: luxor1-loader-x86-binary-v5
+          name: luxor1-loader-x86-binary-v6
           path: |
             out_loader
             out_loader_dry
@@ -2676,7 +2743,7 @@ jobs:
 
       - name: Summary
         run: |
-          echo "## Hasil test luxor1_loader v5" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Hasil test luxor1_loader v6" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Target: semua modul Luxor 1 termuat, kosong=0 di baris TOTAL import." >> "$GITHUB_STEP_SUMMARY"
           echo "Lihat log step 'Jalankan --dry terhadap Luxor3.exe asli' utk konfirmasi." >> "$GITHUB_STEP_SUMMARY"
