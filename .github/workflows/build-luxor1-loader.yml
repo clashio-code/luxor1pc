@@ -2217,6 +2217,17 @@ jobs:
           echo "== versi glibc yang dibutuhkan shim =="
           arm-linux-gnueabihf-objdump -T libeglshim.so | grep -o 'GLIBC_[0-9.]*' | sort -uV
 
+      - name: Resolusi alamat crash (offset dari baris "[esp+000]" di log; 0x30000000 = base out_loader)
+        run: |
+          # return address 0x30005e1b di log -> offset 0x5e1b di out_loader (PIE, base 0x30000000)
+          for off in 0x5e1b 0x5e16; do
+            echo "=== offset $off ==="
+            addr2line -f -i -p -a -e out_loader $off || true
+            a=$(printf '%d' $off)
+            objdump -d -M intel -C --no-show-raw-insn \
+              --start-address=$((a - 96)) --stop-address=$((a + 16)) out_loader | tail -n 40 || true
+          done
+
       - name: Upload binary hasil compile
         uses: actions/upload-artifact@v4
         with:
