@@ -185,7 +185,7 @@ jobs:
                   const U *w = (const U *)__builtin_frame_address(0); char lb[96]; int n = 0;
                   fprintf(stderr, "[ll] wpath(NULL)! asal:");
                   for (int i = 0; i < 96 && n < 4; i++) if (in_game_code(w[i])) { fprintf(stderr, " %s", mod_label(w[i], lb, sizeof lb)); n++; }
-                  fprintf(stderr, "\n"); fflush(NULL); out[0] = 0; return;
+                  fprintf(stderr, "\n"); fflush(stderr); out[0] = 0; return;
               }
               if (isalpha((unsigned char)in[0]) && in[1] == ':') snprintf(tmp, sizeof tmp, "%s/%s", g_root, in + 2);
               else snprintf(tmp, sizeof tmp, "%s", in);
@@ -553,7 +553,7 @@ jobs:
           #ifdef CAN_EXEC
               setup_thread_teb(1 << 20);
           #endif
-              { char lb[96]; fprintf(stderr, "[ll] thread baru: fn=%08x (%s)\n", (U)(uintptr_t)t->fn, mod_label((U)(uintptr_t)t->fn, lb, sizeof lb)); fflush(NULL); }
+              { char lb[96]; fprintf(stderr, "[ll] thread baru: fn=%08x (%s)\n", (U)(uintptr_t)t->fn, mod_label((U)(uintptr_t)t->fn, lb, sizeof lb)); fflush(stderr); }
               t->code = t->fn(t->arg); t->done = 1; return NULL;
           }
           static U WINAPI w_CreateThread(void *sa, U stack, ThreadFn fn, void *arg, U flags, U *tid) {
@@ -714,14 +714,14 @@ jobs:
               static const struct { int es, r, g, b, a, depth; } cfg[] = {
                   {0, 8,8,8,8, 24}, {0, 8,8,8,0, 16}, {0, 5,6,5,0, 16}, {1, 8,8,8,8, 24} };
               if (getenv("LUXOR_GLX")) {
-                  fprintf(stderr, "[ll] mode glX: SDL_CreateWindow (tanpa flag OPENGL)...\n"); fflush(NULL);
+                  fprintf(stderr, "[ll] mode glX: SDL_CreateWindow (tanpa flag OPENGL)...\n"); fflush(stderr);
                   g_win = SDL_CreateWindow("Luxor", 0, 0, g_scr_w, g_scr_h, SDL_WINDOW_FULLSCREEN);
-                  fprintf(stderr, "[ll] mode glX: window=%p err=%s\n", (void *)g_win, g_win ? "-" : SDL_GetError()); fflush(NULL);
-                  fprintf(stderr, "[ll] mode glX: glXCreateContext...\n"); fflush(NULL);
+                  fprintf(stderr, "[ll] mode glX: window=%p err=%s\n", (void *)g_win, g_win ? "-" : SDL_GetError()); fflush(stderr);
+                  fprintf(stderr, "[ll] mode glX: glXCreateContext...\n"); fflush(stderr);
                   void *gc = glXCreateContext(NULL, NULL, NULL, 1);
-                  fprintf(stderr, "[ll] mode glX: ctx=%p, glXMakeCurrent...\n", gc); fflush(NULL);
+                  fprintf(stderr, "[ll] mode glX: ctx=%p, glXMakeCurrent...\n", gc); fflush(stderr);
                   int mk = gc ? glXMakeCurrent(NULL, 0, gc) : 0;
-                  fprintf(stderr, "[ll] mode glX: MakeCurrent=%d\n", mk); fflush(NULL);
+                  fprintf(stderr, "[ll] mode glX: MakeCurrent=%d\n", mk); fflush(stderr);
                   if (gc) { g_glx = 1; g_glctx = (SDL_GLContext)gc; }
               }
               for (int i = 0; i < 4 && !g_glctx && !g_glx; i++) {
@@ -735,10 +735,10 @@ jobs:
                   SDL_GL_SetAttribute(SDL_GL_RED_SIZE, cfg[ci].r); SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, cfg[ci].g);
                   SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, cfg[ci].b); SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, cfg[ci].a);
                   SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, cfg[ci].depth); SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-                  fprintf(stderr, "[ll] cfg %d: SDL_CreateWindow...\n", ci); fflush(NULL);
+                  fprintf(stderr, "[ll] cfg %d: SDL_CreateWindow...\n", ci); fflush(stderr);
                   g_win = SDL_CreateWindow("Luxor", 0, 0, g_scr_w, g_scr_h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
-                  fprintf(stderr, "[ll] cfg %d: window=%p\n", ci, (void *)g_win); fflush(NULL);
-                  fprintf(stderr, "[ll] cfg %d: SDL_GL_CreateContext...\n", ci); fflush(NULL);
+                  fprintf(stderr, "[ll] cfg %d: window=%p\n", ci, (void *)g_win); fflush(stderr);
+                  fprintf(stderr, "[ll] cfg %d: SDL_GL_CreateContext...\n", ci); fflush(stderr);
                   if (g_win) g_glctx = SDL_GL_CreateContext(g_win);
                   fprintf(stderr, "[ll] GL cfg %d (es=%d rgba=%d%d%d%d depth=%d): %s\n", ci, cfg[ci].es,
                           cfg[ci].r, cfg[ci].g, cfg[ci].b, cfg[ci].a, cfg[ci].depth, g_glctx ? "ok" : SDL_GetError());
@@ -750,10 +750,10 @@ jobs:
               { const char *e1 = getenv("SDL_VIDEO_GL_DRIVER");
                 fprintf(stderr, "[ll] SDL_VIDEO_GL_DRIVER=%s ctx=%p cur=%p sdl_glGetString=%p link_glGetString=%p\n",
                         e1 ? e1 : "(unset)", (void *)g_glctx, (void *)SDL_GL_GetCurrentContext(),
-                        SDL_GL_GetProcAddress("glGetString"), (void *)&glGetString); fflush(NULL); }
+                        SDL_GL_GetProcAddress("glGetString"), (void *)&glGetString); fflush(stderr); }
               typedef const unsigned char *(*gs_t)(unsigned);
               gs_t gs = getenv("LUXOR_NOLINKGL") ? (gs_t)SDL_GL_GetProcAddress("glGetString") : (gs_t)&glGetString;
-              fprintf(stderr, "[ll] panggil glGetString (%s)...\n", getenv("LUXOR_NOLINKGL") ? "SDL/GLES asli" : "link gl4es"); fflush(NULL);
+              fprintf(stderr, "[ll] panggil glGetString (%s)...\n", getenv("LUXOR_NOLINKGL") ? "SDL/GLES asli" : "link gl4es"); fflush(stderr);
               const char *rn = (const char *)gs(GL_RENDERER), *ver = (const char *)gs(GL_VERSION);
               fprintf(stderr, "[ll] GL renderer=%s versi=%s\n", rn ? rn : "(null)", ver ? ver : "(null)");
               if (getenv("LUXOR_DIAG")) { fprintf(stderr, "[ll] DIAG ok, keluar\n"); fflush(NULL); _exit(0); }
@@ -775,9 +775,9 @@ jobs:
           static U WINAPI w_SetWindowPos(U hwnd, U after, I x, I y, I w, I h, U fl) {
               (void)hwnd;(void)after;(void)x;(void)y;(void)fl; if (w > 0 && h > 0) { g_win_w = w; g_win_h = h; } return 1; }
           static U WINAPI w_InvalidateRect(U hwnd, const void *r, U erase) { (void)hwnd;(void)r;(void)erase; return 1; }
-          static U WINAPI w_SetForegroundWindow(U hwnd) { (void)hwnd; fprintf(stderr, "[ll] SetForegroundWindow (no-op)\n"); fflush(NULL); return 1; }
+          static U WINAPI w_SetForegroundWindow(U hwnd) { (void)hwnd; fprintf(stderr, "[ll] SetForegroundWindow (no-op)\n"); fflush(stderr); return 1; }
           static U WINAPI w_SetFocus(U hwnd) { (void)hwnd; return 0; }
-          static U WINAPI w_ShowWindow(U hwnd, I cmd) { (void)hwnd; fprintf(stderr, "[ll] ShowWindow(cmd=%d) (no-op, window SDL sudah tampil)\n", cmd); fflush(NULL); return 1; }
+          static U WINAPI w_ShowWindow(U hwnd, I cmd) { (void)hwnd; fprintf(stderr, "[ll] ShowWindow(cmd=%d) (no-op, window SDL sudah tampil)\n", cmd); fflush(stderr); return 1; }
           static U WINAPI w_GetDesktopWindow(void) { TR("GetDesktopWindow\n"); return 0x00010000u; }
           static U WINAPI w_GetDC(U hwnd) { (void)hwnd; TR("GetDC\n"); ensure_sdl_window(); return g_fake_hdc; }
           static U WINAPI w_FindWindowA(const char *cls, const char *name) { (void)cls;(void)name; return 0; } /* 0 = tidak ketemu */
@@ -997,13 +997,13 @@ jobs:
           static int attr_skip(void) { static int v = -1; if (v < 0) v = getenv("LUXOR_NOATTRIB") ? 1 : 0; return v; }
           static void WINAPI w_glPopAttrib(void) {
               GLT("glPopAttrib");
-              if (g_attr_log++ < 16) { fprintf(stderr, "[ll] glPopAttrib depth %d->%d%s\n", g_attr_depth, g_attr_depth - 1, attr_skip() ? " (DILEWATI)" : ""); fflush(NULL); }
+              if (g_attr_log++ < 16) { fprintf(stderr, "[ll] glPopAttrib depth %d->%d%s\n", g_attr_depth, g_attr_depth - 1, attr_skip() ? " (DILEWATI)" : ""); fflush(stderr); }
               g_attr_depth--;
               if (!attr_skip()) glPopAttrib();
           }
           static void WINAPI w_glPushAttrib(U mask) {
               GLT("glPushAttrib"); g_attr_depth++;
-              if (g_attr_log++ < 16) { fprintf(stderr, "[ll] glPushAttrib(0x%x) depth->%d%s\n", mask, g_attr_depth, attr_skip() ? " (DILEWATI)" : ""); fflush(NULL); }
+              if (g_attr_log++ < 16) { fprintf(stderr, "[ll] glPushAttrib(0x%x) depth->%d%s\n", mask, g_attr_depth, attr_skip() ? " (DILEWATI)" : ""); fflush(stderr); }
               if (!attr_skip()) glPushAttrib(mask);
           }
           static void WINAPI w_glBindTexture(U target, U tex) { GLT("glBindTexture"); glBindTexture(target, tex); }
@@ -1451,8 +1451,8 @@ jobs:
           static U WINAPI w_wglShareLists(U a, U b) { (void)a; (void)b; return 1; }
           static U WINAPI w_wglSwapBuffers(U hdc) { return w_SwapBuffers(hdc); }
 
-          static U WINAPI w_SetActiveWindow(U h) { (void)h; fprintf(stderr, "[ll] SetActiveWindow\n"); fflush(NULL); return 0; }
-          static U WINAPI w_BringWindowToTop(U h) { (void)h; fprintf(stderr, "[ll] BringWindowToTop\n"); fflush(NULL); return 1; }
+          static U WINAPI w_SetActiveWindow(U h) { (void)h; fprintf(stderr, "[ll] SetActiveWindow\n"); fflush(stderr); return 0; }
+          static U WINAPI w_BringWindowToTop(U h) { (void)h; fprintf(stderr, "[ll] BringWindowToTop\n"); fflush(stderr); return 1; }
           /* fmod: PlayEx dipetakan ke Stream_Play (musik lewat SDL2_mixer) */
           static I WINAPI w_FSOUND_Stream_PlayEx(I channel, U handle, void *dsp, I paused) { (void)dsp; (void)paused; return w_FSOUND_Stream_Play(channel, handle); }
 
@@ -1469,7 +1469,7 @@ jobs:
               U mode = *(const U *)p; p += 4; if (mode > 1) p += 4;
               U key = 0; for (const char *k = "Lux0424GHC"; *k; k++) key = ((key << 8) | (key >> 24)) | (U)(I)(signed char)*k;
               U oep = *(const U *)p ^ key;
-              fprintf(stderr, "[ll] luxorres!mainDLLInit: mode=%u OEP=%08x (trial dilewati)\n", mode, oep); fflush(NULL);
+              fprintf(stderr, "[ll] luxorres!mainDLLInit: mode=%u OEP=%08x (trial dilewati)\n", mode, oep); fflush(stderr);
               if (!in_game_code(oep)) { fprintf(stderr, "[ll] OEP di luar modul game, batal\n"); _exit(97); }
               ((void (*)(void))(uintptr_t)oep)();
               return 1;
@@ -1482,9 +1482,9 @@ jobs:
           static char *g_argv[2]; static char **g_argvp; static char *g_envp[1];
           static FILE *cd_file(void *f) { char *p = (char *)f; if (p >= g_iob && p < g_iob + sizeof g_iob) { int i = (int)((p - g_iob) / 32); return i == 0 ? stdin : i == 1 ? stdout : stderr; } return (FILE *)f; }
           static int cd_fprintf(void *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(cd_file(f), fmt, ap); va_end(ap); return r; }
-          static int cd_fflush(void *f) { return f ? fflush(cd_file(f)) : fflush(NULL); }
-          static U cd_fwrite(const void *b, U sz, U n, void *f) { return (U)fwrite(b, sz, n, cd_file(f)); }
-          static U cd_fread(void *b, U sz, U n, void *f) { return (U)fread(b, sz, n, cd_file(f)); }
+          static int cd_fflush(void *f) { return f ? fflush(cd_file(f)) : fflush(stderr); }
+          static U cd_fwrite(const void *b, U sz, U n, void *f) { if (!b || !sz || !n) { TR("fwrite guard: b=%p sz=%u n=%u\n", b, sz, n); return 0; } return (U)fwrite(b, sz, n, cd_file(f)); }
+          static U cd_fread(void *b, U sz, U n, void *f) { if (!b || !sz || !n) { TR("fread guard: b=%p sz=%u n=%u\n", b, sz, n); return 0; } return (U)fread(b, sz, n, cd_file(f)); }
           static int cd_fclose(void *f) { return fclose(cd_file(f)); }
           static int cd_fseek(void *f, long o, int w) { return fseek(cd_file(f), o, w); }
           static long cd_ftell(void *f) { return ftell(cd_file(f)); }
@@ -1980,9 +1980,9 @@ jobs:
           #ifdef CAN_EXEC
               while (g_init_next < g_ninit) {
                   Mod *m = g_initq[g_init_next++];
-                  fprintf(stderr, "[ll] DllMain(%s, ATTACH)...\n", m->name); fflush(NULL);
+                  fprintf(stderr, "[ll] DllMain(%s, ATTACH)...\n", m->name); fflush(stderr);
                   U r = ((U (WINAPI *)(U, U, U))(uintptr_t)m->entry)((U)(uintptr_t)m->base, 1, 0);
-                  fprintf(stderr, "[ll] DllMain(%s) -> %u\n", m->name, r); fflush(NULL);
+                  fprintf(stderr, "[ll] DllMain(%s) -> %u\n", m->name, r); fflush(stderr);
               }
           #endif
           }
@@ -2124,7 +2124,8 @@ jobs:
           fi
           echo "SDL_CFLAGS=$SDL_CFLAGS"
           echo "SDL_LIBS=$SDL_LIBS"
-          gcc -m32 -O1 -o out_loader src/luxor1_loader.c $SDL_CFLAGS $SDL_LIBS -lGL -lpthread -lm
+          gcc -m32 -O1 -g -o out_loader src/luxor1_loader.c $SDL_CFLAGS $SDL_LIBS -lGL -lpthread -lm -Wl,-Map=out_loader.map
+          nm -n out_loader | grep -i " t " > out_loader.syms || true
           echo "Compile OK (mode normal, -m32, SDL2+GL+mixer linked)"
           file out_loader
 
@@ -2223,6 +2224,8 @@ jobs:
           path: |
             out_loader
             out_loader_dry
+            out_loader.map
+            out_loader.syms
             libeglshim.so
           retention-days: 30
 
