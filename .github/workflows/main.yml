@@ -100,6 +100,7 @@ jobs:
           static int mod_filename(U mod, char *buf, U size);
           static int in_game_code(U eip);
           static void crash_where(U eip);
+          static const char *mod_label(U a, char *buf, size_t n);
           static void run_inits(void);
 
 
@@ -298,7 +299,7 @@ jobs:
           /* v1 (Luxor 1): modul/DLL ditangani loader modul PE (mod_*), bukan lagi daftar DLL palsu saja. */
           static const char *k_dlls[] = { "kernel32","user32","gdi32","advapi32","opengl32","msvcrt","winmm","shell32","version",
                                           "ole32","oleaut32","wininet","ws2_32","wsock32","msacm32","ddraw","d3d8","shfolder",
-                                          "fmod","dsetup","crash","luxorres" };
+                                          "fmod","dsetup","crash","luxorres","riched32","riched20","comctl32","comdlg32","imm32" };
           static int known_dll(const char *n) {
               char b[64]; const char *s = strrchr(n, '\\'); if (!s) s = strrchr(n, '/'); s = s ? s + 1 : n;
               size_t l = strlen(s); if (l >= sizeof b) return -1;
@@ -766,9 +767,9 @@ jobs:
           static U WINAPI w_SetWindowPos(U hwnd, U after, I x, I y, I w, I h, U fl) {
               (void)hwnd;(void)after;(void)x;(void)y;(void)fl; if (w > 0 && h > 0) { g_win_w = w; g_win_h = h; } return 1; }
           static U WINAPI w_InvalidateRect(U hwnd, const void *r, U erase) { (void)hwnd;(void)r;(void)erase; return 1; }
-          static U WINAPI w_SetForegroundWindow(U hwnd) { (void)hwnd; if (g_win) SDL_RaiseWindow(g_win); return 1; }
+          static U WINAPI w_SetForegroundWindow(U hwnd) { (void)hwnd; fprintf(stderr, "[ll] SetForegroundWindow (no-op)\n"); fflush(NULL); return 1; }
           static U WINAPI w_SetFocus(U hwnd) { (void)hwnd; return 0; }
-          static U WINAPI w_ShowWindow(U hwnd, I cmd) { (void)hwnd;(void)cmd; if (g_win) SDL_ShowWindow(g_win); return 1; }
+          static U WINAPI w_ShowWindow(U hwnd, I cmd) { (void)hwnd; fprintf(stderr, "[ll] ShowWindow(cmd=%d) (no-op, window SDL sudah tampil)\n", cmd); fflush(NULL); return 1; }
           static U WINAPI w_GetDesktopWindow(void) { TR("GetDesktopWindow\n"); return 0x00010000u; }
           static U WINAPI w_GetDC(U hwnd) { (void)hwnd; TR("GetDC\n"); ensure_sdl_window(); return g_fake_hdc; }
           static U WINAPI w_FindWindowA(const char *cls, const char *name) { (void)cls;(void)name; return 0; } /* 0 = tidak ketemu */
@@ -1740,7 +1741,7 @@ jobs:
               const U *sp = (const U *)(uintptr_t)r[REG_ESP];
               for (int i = 0; i < 128; i++) {
                   if (i < 8) fprintf(stderr, "[ll] [esp+%03x] = %08x\n", i * 4, sp[i]);
-                  else if (in_game_code(sp[i])) fprintf(stderr, "[ll] [esp+%03x] = %08x (.text)\n", i * 4, sp[i]);
+                  else if (in_game_code(sp[i])) { char lb[96]; fprintf(stderr, "[ll] [esp+%03x] = %08x (%s)\n", i * 4, sp[i], mod_label(sp[i], lb, sizeof lb)); }
               }
               if (sig == SIGSEGV && in_game_code((U)r[REG_EIP]) && n_seh++ < 32) {
                   seh_redirect(r, (U)(uintptr_t)si->si_addr); return;
@@ -1815,6 +1816,13 @@ jobs:
           static int in_game_code(U a) {
               for (int i = 0; i < g_nmods; i++) { U b = (U)(uintptr_t)g_mods[i].base; if (a >= b && a < b + g_mods[i].size) return 1; }
               return 0;
+          }
+          static const char *mod_label(U a, char *buf, size_t n) {
+              for (int i = 0; i < g_nmods; i++) {
+                  U b = (U)(uintptr_t)g_mods[i].base;
+                  if (a >= b && a < b + g_mods[i].size) { snprintf(buf, n, "%s+0x%x", g_mods[i].name, a - b); return buf; }
+              }
+              snprintf(buf, n, "?"); return buf;
           }
           static void crash_where(U eip) {
               for (int i = 0; i < g_nmods; i++) {
