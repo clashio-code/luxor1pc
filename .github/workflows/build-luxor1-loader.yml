@@ -108,6 +108,11 @@ jobs:
           static int g_trace;
           #define TR(...) do { if (g_trace) { fprintf(stderr, "[ll] " __VA_ARGS__); } } while (0)
 
+          /* v2: stderr tidak di-buffer, jadi fflush(stderr) tidak perlu. Crash (raise SIGSEGV) terjadi tepat di
+             fflush(stderr) dalam w_BringWindowToTop, jadi semua fflush(stderr) dilewati; fflush(NULL)/file lain tetap. */
+          static inline int ll_fflush(FILE *f) { return f == stderr ? 0 : (fflush)(f); }
+          #define fflush(f) ll_fflush(f)
+
           /* ------------------------------------------------------------------ */
           /* State global                                                        */
           /* ------------------------------------------------------------------ */
@@ -1452,7 +1457,7 @@ jobs:
           static U WINAPI w_wglSwapBuffers(U hdc) { return w_SwapBuffers(hdc); }
 
           static U WINAPI w_SetActiveWindow(U h) { (void)h; fprintf(stderr, "[ll] SetActiveWindow\n"); fflush(stderr); return 0; }
-          static U WINAPI w_BringWindowToTop(U h) { (void)h; fprintf(stderr, "[ll] BringWindowToTop\n"); fflush(stderr); return 1; }
+          static U WINAPI w_BringWindowToTop(U h) { (void)h; { static const char m[] = "[ll] BringWindowToTop\n"; ssize_t w = write(2, m, sizeof m - 1); (void)w; } return 1; }
           /* fmod: PlayEx dipetakan ke Stream_Play (musik lewat SDL2_mixer) */
           static I WINAPI w_FSOUND_Stream_PlayEx(I channel, U handle, void *dsp, I paused) { (void)dsp; (void)paused; return w_FSOUND_Stream_Play(channel, handle); }
 
@@ -1728,6 +1733,8 @@ jobs:
           static void segv_handler(int sig, siginfo_t *si, void *ctx) {
               ucontext_t *uc = ctx;
               static int n_seh;
+              fprintf(stderr, "[ll] si_code=%d si_pid=%d getpid=%d tid=%ld (si_code<=0 = signal dikirim proses sendiri via raise/tgkill)\n",
+                      si->si_code, (int)si->si_pid, (int)getpid(), (long)syscall(SYS_gettid));
               fprintf(stderr, "[ll] SIGSEGV addr=%p eip=%08x esp=%08x eax=%08x\n", si->si_addr,
                       (unsigned)uc->uc_mcontext.gregs[REG_EIP], (unsigned)uc->uc_mcontext.gregs[REG_ESP], (unsigned)uc->uc_mcontext.gregs[REG_EAX]);
               greg_t *r = uc->uc_mcontext.gregs;
