@@ -180,6 +180,12 @@ jobs:
           }
           static void wpath(const char *in, char *out) {
               char tmp[PATH_MAX];
+              if (!in) { /* bug di pemanggil: jangan crash, catat asalnya */
+                  const U *w = (const U *)__builtin_frame_address(0); char lb[96]; int n = 0;
+                  fprintf(stderr, "[ll] wpath(NULL)! asal:");
+                  for (int i = 0; i < 96 && n < 4; i++) if (in_game_code(w[i])) { fprintf(stderr, " %s", mod_label(w[i], lb, sizeof lb)); n++; }
+                  fprintf(stderr, "\n"); fflush(NULL); out[0] = 0; return;
+              }
               if (isalpha((unsigned char)in[0]) && in[1] == ':') snprintf(tmp, sizeof tmp, "%s/%s", g_root, in + 2);
               else snprintf(tmp, sizeof tmp, "%s", in);
               for (char *q = tmp; *q; q++) if (*q == '\\') *q = '/';
@@ -299,7 +305,7 @@ jobs:
           /* v1 (Luxor 1): modul/DLL ditangani loader modul PE (mod_*), bukan lagi daftar DLL palsu saja. */
           static const char *k_dlls[] = { "kernel32","user32","gdi32","advapi32","opengl32","msvcrt","winmm","shell32","version",
                                           "ole32","oleaut32","wininet","ws2_32","wsock32","msacm32","ddraw","d3d8","shfolder",
-                                          "fmod","dsetup","crash","luxorres","riched32","riched20","comctl32","comdlg32","imm32" };
+                                          "fmod","dsetup","crash","luxorres" };
           static int known_dll(const char *n) {
               char b[64]; const char *s = strrchr(n, '\\'); if (!s) s = strrchr(n, '/'); s = s ? s + 1 : n;
               size_t l = strlen(s); if (l >= sizeof b) return -1;
@@ -546,6 +552,7 @@ jobs:
           #ifdef CAN_EXEC
               setup_thread_teb(1 << 20);
           #endif
+              { char lb[96]; fprintf(stderr, "[ll] thread baru: fn=%08x (%s)\n", (U)(uintptr_t)t->fn, mod_label((U)(uintptr_t)t->fn, lb, sizeof lb)); fflush(NULL); }
               t->code = t->fn(t->arg); t->done = 1; return NULL;
           }
           static U WINAPI w_CreateThread(void *sa, U stack, ThreadFn fn, void *arg, U flags, U *tid) {
